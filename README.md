@@ -115,6 +115,7 @@ aispace ホストでは swap を有効にしないこと。swap の実験は使�
 ```sh
 cd ~/src/webrtc-nbd-demo/bigmem2
 cargo test --release            # 決定的テスト（下記）。数秒
+DONORS=4 PAGES=256 GRACE=3 node scripts/run.mjs   # 実ブラウザの WebRTC スモーク試験（1 MiB 程度、約 30 秒）
 node scripts/run.mjs            # ヘッドレス Chrome 8 タブ × 64 MiB、ログは logs/<時刻>/result.txt
 LOSS=5 node scripts/run.mjs     # 同じ試験を、ループバックが 5 % のパケットを落とす使い捨てネットワーク名前空間で
 swaptest/build-initrd.sh && node swaptest/run.mjs   # 使い捨て KVM ゲストで swap（下記）

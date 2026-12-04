@@ -6,6 +6,7 @@
 // LOSS=5 re-runs everything inside an unprivileged user+network namespace whose loopback drops 5 % of all
 // packets (tc netem), so the lossy read channel really loses messages. The host network is not touched.
 // Env: CHROME, DONORS (8), MIB (64), PAGES (16384 = 64 MiB), GRACE (8 s), LOSS (0)
+// Smoke test (tiny data, under a minute): DONORS=4 PAGES=256 GRACE=3 node scripts/run.mjs
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,7 +25,7 @@ const BIN = join(HERE, "../target/release/bigmem2");
 const HTTP = "127.0.0.1:28793", NBDURI = "nbd://127.0.0.1:28810";
 const URL = `http://${HTTP}/bigmem2/`;
 const DONORS = +(process.env.DONORS ?? 8), MIB = process.env.MIB ?? "64";
-const PAGES = +(process.env.PAGES ?? 16384), GRACE = +(process.env.GRACE ?? 8);
+const PAGES = +(process.env.PAGES ?? 16384), GRACE = +(process.env.GRACE ?? 8), SMALL = Math.min(2048, PAGES);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const LOG = join(HERE, "../logs", new Date().toISOString().replace(/[:.]/g, "-"));
 mkdirSync(LOG, { recursive: true });
@@ -85,7 +86,7 @@ const count = (s, st) => s.donors.filter(d => d.state === st).length;
 const brief = s => `donors live=${count(s, "live")} grace=${count(s, "grace")} ` +
   `shapes=${JSON.stringify(s.shapes)} coded=${s.pages_coded} filled=${s.pages_filled} stored=${(s.stored_bytes / 2 ** 20).toFixed(1)}MiB ` +
   `logical=${(s.logical_bytes / 2 ** 20).toFixed(1)}MiB degraded=${s.degraded} waiting=${s.waiting_pages} unreadable=${s.unreadable} ` +
-  `backlog=${s.repair_backlog} repaired=${s.repaired} hedged=${s.hedged} retries=${s.read_retries} rerr=${s.read_err} werr=${s.write_err}`;
+  `backlog=${s.repair_backlog} repaired=${s.repaired_shards} reencoded=${s.reencoded} pending=${s.pages_pending} fence=${s.fence_rejects} canceled=${s.canceled} hedged=${s.hedged} retries=${s.read_retries} rerr=${s.read_err} werr=${s.write_err}`;
 async function waitStatus(pred, what, ms = 120000) {
   const t0 = Date.now();
   for (;;) {
@@ -117,8 +118,8 @@ try {
   log("\n## 1. single browser: 1+0, mixed pages");
   const tabs = [await startDonor(port)];
   await waitStatus(s => s.donors.length === 1, "1 donor");
-  expect(ok(check("write", 1, 0, 2048)), "write 8 MiB to 1 donor");
-  expect(ok(check("verify", 1, 0, 2048)), "read back 8 MiB from 1 donor");
+  expect(ok(check("write", 1, 0, SMALL)), `write ${SMALL / 256} MiB to 1 donor`);
+  expect(ok(check("verify", 1, 0, SMALL)), `read back ${SMALL / 256} MiB from 1 donor`);
   let s = await status();
   log(`  ${brief(s)}`);
   expect(s.shapes["1+0"] > 0, "single-browser pages are 1+0");
@@ -129,7 +130,7 @@ try {
   for (let i = 1; i < DONORS; i++) tabs.push(await startDonor(port));
   const want = DONORS >= 8 ? "4+4" : null;
   await waitStatus(s => s.donors.length === DONORS && s.repair_backlog === 0 && Object.keys(s.shapes).length === 1 && (!want || s.shapes[want]), "re-encode done");
-  expect(ok(check("verify", 1, 0, 2048)), "8 MiB still correct after re-encode");
+  expect(ok(check("verify", 1, 0, SMALL)), "still correct after re-encode");
 
   log(`\n## 3. bulk: ${PAGES} pages (${PAGES / 256} MiB) mixed write/read with ${DONORS} donors`);
   expect(ok(check("write", 2, 4096, PAGES)), "bulk write");
@@ -139,25 +140,25 @@ try {
   log(`  stored/logical = ${(s.stored_bytes / s.logical_bytes).toFixed(2)} (coded pages only: ${(s.stored_bytes / (s.pages_coded * 4096)).toFixed(2)})`);
 
   log("\n## 4. peer connection lost, same page reconnects: resume with memory intact, no repair");
-  const before = (await status()).repaired;
+  const fixes = s => s.repaired_shards + s.reencoded, before = fixes(await status());
   await tabs[0].ev("lost(peer.pc)");
   await waitStatus(s => count(s, "live") === DONORS, "resumed", 20000);
   let resumed = false;
   for (let i = 0; i < 100 && !resumed; i++, await sleep(200)) resumed = await tabs[0].ev(`document.getElementById("detail").textContent.includes("再接続")`);
   expect(resumed, "page reports resumed");
   expect(ok(check("verify", 2, 4096, PAGES)), "read back after resume");
-  expect((await status()).repaired === before, "no repair needed after resume");
+  expect(fixes(await status()) === before, "no repair needed after resume");
 
   log("\n## 5. one tab drops off the network (grace), one tab is closed (bye): degraded reads, repair");
   await tabs.pop().drop();
   await tabs.pop().close();
   await waitStatus(s => count(s, "grace") === 1 && s.donors.length === DONORS - 1, "1 in grace, 1 gone", 20000);
-  expect(ok(check("verify", 2, 4096, PAGES)), "read back while 2 of 8 donors are missing");
+  expect(ok(check("verify", 2, 4096, PAGES)), "read back while 2 donors are missing");
   const t0 = Date.now();
   s = await waitStatus(s => s.donors.length === DONORS - 2 && s.degraded === 0 && s.repair_backlog === 0, "grace expired + repaired", 600000);
   log(`  repair finished ${((Date.now() - t0) / 1000).toFixed(1)} s after the loss (grace ${GRACE} s)`);
   expect(ok(check("verify", 2, 4096, PAGES)), "read back after repair");
-  expect(ok(check("verify", 1, 0, 2048)), "first 8 MiB still correct");
+  expect(ok(check("verify", 1, 0, SMALL)), "first pages still correct");
 
   const n6 = Math.floor((DONORS - 2) / 2);
   log(`\n## 6. ${n6} more drop at once (= m of the current shape) and read immediately`);
@@ -176,7 +177,7 @@ try {
   log("\n## 8. the last donor drops too: EIO, never wrong data (no durability guarantee)");
   await tabs.pop().drop();
   await waitStatus(s => count(s, "live") === 0, "0 live donors", 20000);
-  const r8 = check("verify", 2, 4096, 1024);
+  const r8 = check("verify", 2, 4096, Math.min(1024, PAGES));
   expect(r8.errors > 0 && r8.mismatch === 0, "reads fail with EIO");
   const w8 = check("write", 4, 210000, 32);
   expect(w8.errors > 0, "writes fail (no donor)");
