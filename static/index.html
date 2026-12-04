@@ -179,7 +179,7 @@ function render(st) {
     ["ページ", `符号化 ${st.pages_coded} / 同値埋め ${st.pages_filled}`],
     ["符号化形 (k+m)", Object.entries(st.shapes).map(([k, v]) => `${k}: ${v}`).join(", ") || "-"],
     ["健全性", `劣化 ${st.degraded} / 待機 ${st.waiting_pages} / 読めない ${st.unreadable}`],
-    ["修復", `待ち ${st.repair_backlog} / 完了 ${st.repaired}`],
+    ["修復", `待ち ${st.repair_backlog} / シャード修復 ${st.repaired_shards} / 再符号化 ${st.reencoded} / 書き込み中 ${st.pages_pending}`],
     ["NBD 要求", `読み ${st.reads} / 書き ${st.writes}（エラー ${st.read_err}/${st.write_err}）`],
     ["読みの再送", `${st.read_retries}（lossy チャネル） / ヘッジ ${st.hedged}`],
   ];

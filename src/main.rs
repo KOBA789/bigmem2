@@ -21,9 +21,9 @@ use log::{info, warn};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use store::{Link, Store};
+use store::{Chan, Link, Store};
 use tokio::sync::mpsc;
-use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::data_channel::DataChannelEvent;
 
 const SIZES_MIB: [u64; 4] = [64, 128, 256, 512];
 
@@ -34,7 +34,6 @@ fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
 struct App {
     store: Arc<Store>,
     rtc: rtc::Config,
-    retry: store::Retry,
     auth: Option<auth::Access>,
     origins: Vec<String>,
     page: String,
@@ -50,14 +49,13 @@ async fn main() -> anyhow::Result<()> {
         grace: Duration::from_secs(env("BIGMEM2_GRACE_SECS", 60)),
         op_timeout: Duration::from_millis(env("BIGMEM2_OP_TIMEOUT_MS", 5000)),
         hedge: Duration::from_millis(env("BIGMEM2_HEDGE_MS", 300)),
-        write_grace: Duration::from_millis(env("BIGMEM2_WRITE_GRACE_MS", 1500)),
         reserve: env("BIGMEM2_RESERVE", 0.1),
-        donor_inflight: env("BIGMEM2_DONOR_INFLIGHT", 256),
+        inflight: env("BIGMEM2_DONOR_INFLIGHT", 256),
         repair_pages_per_sec: env("BIGMEM2_REPAIR_PPS", 500),
-    };
-    let retry = store::Retry {
-        min: Duration::from_millis(env("BIGMEM2_LOSSY_RTO_MIN_MS", 50)),
-        max: Duration::from_millis(env("BIGMEM2_LOSSY_RTO_MAX_MS", 2000)),
+        retry: store::Retry {
+            min: Duration::from_millis(env("BIGMEM2_LOSSY_RTO_MIN_MS", 50)),
+            max: Duration::from_millis(env("BIGMEM2_LOSSY_RTO_MAX_MS", 2000)),
+        },
     };
     let noauth = std::env::var("BIGMEM2_NOAUTH").as_deref() == Ok("1");
     let auth = match (std::env::var("ACCESS_ISSUER"), std::env::var("ACCESS_AUD")) {
@@ -65,7 +63,8 @@ async fn main() -> anyhow::Result<()> {
         _ if noauth => None,
         _ => anyhow::bail!("ACCESS_ISSUER/ACCESS_AUD not set (BIGMEM2_NOAUTH=1 only for local tests)"),
     };
-    let origins = std::env::var("ALLOWED_ORIGINS").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let origins =
+        std::env::var("ALLOWED_ORIGINS").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let rtc = rtc::Config::from_env()?;
     let page = include_str!("../static/index.html").replace("/*ICE_SERVERS*/[]", &rtc.ice_json);
     let store = Store::new(cfg);
@@ -75,16 +74,23 @@ async fn main() -> anyhow::Result<()> {
     let nbd = tokio::net::TcpListener::bind(&nbd_addr).await?;
     tokio::spawn(nbd::serve(nbd, store.clone()));
 
-    let app = Arc::new(App { store, rtc, retry, auth, origins, page });
+    let app = Arc::new(App { store, rtc, auth, origins, page });
     let router = Router::new()
-        .route("/bigmem2/", get(|State(a): State<Arc<App>>| async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], a.page.clone()) }))
+        .route(
+            "/bigmem2/",
+            get(|State(a): State<Arc<App>>| async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], a.page.clone()) }),
+        )
         .route("/bigmem2/api/status", get(|State(a): State<Arc<App>>| async move { Json(a.store.status()) }))
         .route("/bigmem2/offer", post(offer))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
     let http = tokio::net::TcpListener::bind(&http_addr).await?;
     info!("http {http_addr} (/bigmem2/), nbd {nbd_addr}, auth {}", if noauth { "OFF" } else { "Cloudflare Access" });
-    axum::serve(http, router).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+    axum::serve(http, router)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
     Ok(())
 }
 
@@ -141,35 +147,29 @@ static TEXT: Mutex<BTreeMap<u32, mpsc::Sender<String>>> = Mutex::new(BTreeMap::n
 
 /// Runs one connected donor until its peer connection dies or it says bye.
 async fn donor(a: Arc<App>, p: rtc::Peer, token: String, cap: u64, label: String) {
-    let (rel_tx, rel_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (lossy_tx, lossy_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (text_tx, mut text_rx) = mpsc::channel::<String>(4);
-    let link = Arc::new(Link::new(rel_tx, lossy_tx, a.retry, a.store.cfg.donor_inflight));
+    let link = Arc::new(Link::new(a.store.cfg.retry, a.store.cfg.inflight));
     let (id, resumed) = a.store.attach(&token, cap, &label, link.clone());
     TEXT.lock().unwrap().insert(id, text_tx.clone());
     let _ = text_tx.send(serde_json::json!({"type": "welcome", "id": id, "resumed": resumed}).to_string()).await;
 
-    let sender = |dc: Arc<dyn DataChannel>, mut rx: mpsc::Receiver<Vec<u8>>| {
-        tokio::spawn(async move {
-            while let Some(b) = rx.recv().await {
-                if dc.send(bytes::BytesMut::from(&b[..])).await.is_err() {
-                    break;
-                }
+    let (l, rel, lossy) = (link.clone(), p.rel.clone(), p.lossy.clone());
+    let mut tasks = vec![tokio::spawn(async move {
+        while let Some((chan, b)) = l.next_out().await {
+            let dc = if chan == Chan::Rel { &rel } else { &lossy };
+            if dc.send(bytes::BytesMut::from(&b[..])).await.is_err() {
+                break;
             }
-        })
-    };
+        }
+    })];
     let rel = p.rel.clone();
-    let mut tasks = vec![
-        sender(p.rel.clone(), rel_rx),
-        sender(p.lossy.clone(), lossy_rx),
-        tokio::spawn(async move {
-            while let Some(t) = text_rx.recv().await {
-                if rel.send_text(&t).await.is_err() {
-                    break;
-                }
+    tasks.push(tokio::spawn(async move {
+        while let Some(t) = text_rx.recv().await {
+            if rel.send_text(&t).await.is_err() {
+                break;
             }
-        }),
-    ];
+        }
+    }));
     let (bye_tx, mut bye_rx) = mpsc::channel::<()>(1);
     for dc in [p.rel.clone(), p.lossy.clone()] {
         let (link, bye_tx) = (link.clone(), bye_tx.clone());
