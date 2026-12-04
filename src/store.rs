@@ -100,11 +100,14 @@ impl Link {
     pub fn new(retry: Retry, inflight: usize) -> Self {
         let (t0, r0) = mpsc::channel(inflight);
         let (t1, r1) = mpsc::channel(inflight);
-        let (t2, r2) = mpsc::channel(inflight);
+        // Background gets 1/8: once sent, frames share one SCTP association and its buffer with reads,
+        // so app-level priority alone cannot keep a repair burst from delaying reads under loss.
+        let bg = (inflight / 8).max(1);
+        let (t2, r2) = mpsc::channel(bg);
         Link {
             q: [t0, t1, t2],
             rx: tokio::sync::Mutex::new([r0, r1, r2]),
-            permits: [(); 3].map(|_| Semaphore::new(inflight)),
+            permits: [inflight, inflight, bg].map(Semaphore::new),
             pending: Mutex::default(),
             next: AtomicU32::new(1),
             retry,
