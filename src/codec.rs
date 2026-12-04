@@ -14,7 +14,11 @@ pub fn same_filled(p: &[u8]) -> Option<u8> {
 /// (compressed?, bytes). Falls back to raw when LZ4 saves less than 1/16 of the page.
 pub fn compress(p: &[u8]) -> (bool, Vec<u8>) {
     let c = lz4_flex::block::compress(p);
-    if c.len() < PAGE - PAGE / 16 { (true, c) } else { (false, p.to_vec()) }
+    if c.len() < PAGE - PAGE / 16 {
+        (true, c)
+    } else {
+        (false, p.to_vec())
+    }
 }
 
 pub fn decompress(comp: bool, b: &[u8]) -> Option<Vec<u8>> {
@@ -43,16 +47,26 @@ pub fn split(data: &[u8], k: usize, m: usize) -> Vec<Vec<u8>> {
             s
         })
         .collect();
-    ReedSolomon::new(k, m).expect("rs params").encode(&mut shards).expect("rs encode");
+    ReedSolomon::new(k, m)
+        .expect("rs params")
+        .encode(&mut shards)
+        .expect("rs encode");
     shards
 }
 
 /// Rebuilds the first `clen` bytes from any k of the k+m shards.
 pub fn join(mut shards: Vec<Option<Vec<u8>>>, k: usize, m: usize, clen: usize) -> Option<Vec<u8>> {
     if shards[..k].iter().any(|s| s.is_none()) {
-        ReedSolomon::new(k, m).ok()?.reconstruct_data(&mut shards).ok()?;
+        ReedSolomon::new(k, m)
+            .ok()?
+            .reconstruct_data(&mut shards)
+            .ok()?;
     }
-    let mut out: Vec<u8> = shards.into_iter().take(k).flat_map(|s| s.unwrap()).collect();
+    let mut out: Vec<u8> = shards
+        .into_iter()
+        .take(k)
+        .flat_map(|s| s.unwrap())
+        .collect();
     out.truncate(clen);
     (out.len() == clen).then_some(out)
 }
@@ -75,7 +89,11 @@ mod tests {
         let shards = split(&c, 4, 4);
         // any 4 of the 8 shards; worst case: all data shards lost
         for lost in [[0, 1, 2, 3], [4, 5, 6, 7], [0, 2, 5, 7]] {
-            let got: Vec<_> = shards.iter().enumerate().map(|(i, s)| (!lost.contains(&i)).then(|| s.clone())).collect();
+            let got: Vec<_> = shards
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (!lost.contains(&i)).then(|| s.clone()))
+                .collect();
             let back = join(got, 4, 4, c.len()).unwrap();
             assert_eq!(decompress(comp, &back).unwrap(), page, "lost {lost:?}");
         }

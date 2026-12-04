@@ -44,7 +44,9 @@ const MAX_INFLIGHT: usize = 64;
 
 pub async fn serve(listener: TcpListener, store: Arc<Store>) {
     loop {
-        let Ok((sock, peer)) = listener.accept().await else { continue };
+        let Ok((sock, peer)) = listener.accept().await else {
+            continue;
+        };
         let store = store.clone();
         tokio::spawn(async move {
             info!("nbd client {peer} connected");
@@ -105,7 +107,13 @@ async fn session(mut s: TcpStream, store: Arc<Store>) -> anyhow::Result<()> {
                     continue;
                 }
                 if !name_ok {
-                    opt_reply(&mut s, opt, REP_ERR_UNKNOWN, b"only the default export exists").await?;
+                    opt_reply(
+                        &mut s,
+                        opt,
+                        REP_ERR_UNKNOWN,
+                        b"only the default export exists",
+                    )
+                    .await?;
                     continue;
                 }
                 let mut info = 0u16.to_be_bytes().to_vec(); // INFO_EXPORT
@@ -181,8 +189,13 @@ async fn transmission(s: TcpStream, store: Arc<Store>) -> anyhow::Result<()> {
                     _ if (off | len as u64) % PAGE as u64 != 0 => Err(EINVAL), // whole pages only (block size 4096)
                     CMD_READ if len > MAX_PAYLOAD => Err(EINVAL),
                     CMD_READ => store.read(first, count).await,
-                    CMD_WRITE => store.write(first, count, payload.as_deref()).await.map(|_| vec![]),
-                    CMD_TRIM | CMD_WRITE_ZEROES => store.write(first, count, None).await.map(|_| vec![]),
+                    CMD_WRITE => store
+                        .write(first, count, payload.as_deref())
+                        .await
+                        .map(|_| vec![]),
+                    CMD_TRIM | CMD_WRITE_ZEROES => {
+                        store.write(first, count, None).await.map(|_| vec![])
+                    }
                     _ => Err(EINVAL),
                 }
             };

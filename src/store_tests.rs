@@ -46,12 +46,25 @@ fn serve(fake: Arc<Fake>, link: Arc<Link>) -> JoinHandle<()> {
                 u32::from_be_bytes(f[8..12].try_into().unwrap()) as usize,
                 u32::from_be_bytes(f[12..16].try_into().unwrap()) as usize,
             );
-            assert_eq!(chan, if op == OP_READ { Chan::Lossy } else { Chan::Rel });
+            assert_eq!(
+                chan,
+                if op == OP_READ {
+                    Chan::Lossy
+                } else {
+                    Chan::Rel
+                }
+            );
             if op == OP_READ && fake.drop_reads.load(Relaxed) > 0 {
                 fake.drop_reads.fetch_sub(1, Relaxed);
                 continue;
             }
-            let delay = *if op == OP_READ { &fake.rdelay } else { &fake.wdelay }.lock().unwrap();
+            let delay = *if op == OP_READ {
+                &fake.rdelay
+            } else {
+                &fake.wdelay
+            }
+            .lock()
+            .unwrap();
             let (fake, link) = (fake.clone(), link.clone());
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
@@ -72,8 +85,15 @@ fn serve(fake: Arc<Fake>, link: Arc<Link>) -> JoinHandle<()> {
 
 impl T {
     fn new(n: usize) -> Self {
-        let cfg = Config { device_size: 64 << 20, grace: Duration::from_secs(10), op_timeout: Duration::from_secs(2) };
-        let mut t = T { store: Store::new(cfg), peers: vec![] };
+        let cfg = Config {
+            device_size: 64 << 20,
+            grace: Duration::from_secs(10),
+            op_timeout: Duration::from_secs(2),
+        };
+        let mut t = T {
+            store: Store::new(cfg),
+            peers: vec![],
+        };
         for _ in 0..n {
             t.add();
         }
@@ -91,10 +111,17 @@ impl T {
         });
         let i = self.peers.len();
         let link = Arc::new(Link::new());
-        let (id, resumed) = self.store.attach(&format!("token-{i}"), CAP, "fake", link.clone());
+        let (id, resumed) = self
+            .store
+            .attach(&format!("token-{i}"), CAP, "fake", link.clone());
         assert!(!resumed);
         let task = serve(fake.clone(), link.clone());
-        self.peers.push(Peer { fake, link, id, task });
+        self.peers.push(Peer {
+            fake,
+            link,
+            id,
+            task,
+        });
     }
 
     /// Connection lost (memory kept, grace starts).
@@ -108,7 +135,11 @@ impl T {
     fn reconnect(&mut self, i: usize) {
         let p = &mut self.peers[i];
         p.link = Arc::new(Link::new());
-        assert_eq!(self.store.attach(&format!("token-{i}"), CAP, "fake", p.link.clone()), (p.id, true));
+        assert_eq!(
+            self.store
+                .attach(&format!("token-{i}"), CAP, "fake", p.link.clone()),
+            (p.id, true)
+        );
         p.task = serve(p.fake.clone(), p.link.clone());
     }
 
@@ -119,7 +150,11 @@ impl T {
     /// Placed shards of a page (index, shard).
     fn shards(&self, pno: u64) -> Vec<(usize, Shard)> {
         match &self.store.inner.lock().unwrap().pages[&pno].body {
-            Body::Coded { shards, .. } => shards.iter().enumerate().filter_map(|(i, s)| Some((i, (*s)?))).collect(),
+            Body::Coded { shards, .. } => shards
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| Some((i, (*s)?)))
+                .collect(),
             Body::Fill(_) => vec![],
         }
     }
@@ -140,7 +175,11 @@ impl T {
             }
         }
         for (id, d) in &g.donors {
-            assert_eq!(d.alloc.used, want.get(id).copied().unwrap_or(0), "donor {id} usage");
+            assert_eq!(
+                d.alloc.used,
+                want.get(id).copied().unwrap_or(0),
+                "donor {id} usage"
+            );
         }
     }
 }
@@ -156,15 +195,24 @@ fn page(s: u64, i: u64) -> Vec<u8> {
     };
     match i % 4 {
         0 => (0..PAGE).map(|_| rnd()).collect(),
-        1 => format!("page {i} seed {s} ").into_bytes().into_iter().cycle().take(PAGE).collect(),
+        1 => format!("page {i} seed {s} ")
+            .into_bytes()
+            .into_iter()
+            .cycle()
+            .take(PAGE)
+            .collect(),
         2 => vec![(s + i) as u8; PAGE],
-        _ => (0..PAGE).map(|j| if j < 1024 { rnd() } else { 0 }).collect(),
+        _ => (0..PAGE)
+            .map(|j| if j < 1024 { rnd() } else { 0 })
+            .collect(),
     }
 }
 
 async fn write_pages(t: &T, s: u64, pages: std::ops::Range<u64>) -> Result<(), u32> {
     let data: Vec<u8> = pages.clone().flat_map(|i| page(s, i)).collect();
-    t.store.write(pages.start, pages.end - pages.start, Some(&data)).await
+    t.store
+        .write(pages.start, pages.end - pages.start, Some(&data))
+        .await
 }
 
 async fn verify(t: &T, s: u64, pages: std::ops::Range<u64>) {
@@ -199,7 +247,10 @@ async fn read_write_needs_four_donors_and_places_up_to_eight() {
         t.check_alloc();
     }
     let s = t.store.status();
-    assert_eq!((s.pages_pending, s.write_err, s.read_err, s.fence_rejects), (0, 1, 0, 0));
+    assert_eq!(
+        (s.pages_pending, s.write_err, s.read_err, s.fence_rejects),
+        (0, 1, 0, 0)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -210,12 +261,24 @@ async fn commit_at_target_then_late_ack_without_repair() {
     }
     let t0 = Instant::now();
     t.store.write(0, 1, Some(&page(1, 0))).await.unwrap();
-    assert!(t0.elapsed() < 100 * MS, "commits at 6 of 8 ACKs, not waiting for slow donors");
-    assert_eq!(t.shards(0).iter().filter(|(_, s)| s.st == St::Pending).count(), 2);
+    assert!(
+        t0.elapsed() < 100 * MS,
+        "commits at 6 of 8 ACKs, not waiting for slow donors"
+    );
+    assert_eq!(
+        t.shards(0)
+            .iter()
+            .filter(|(_, s)| s.st == St::Pending)
+            .count(),
+        2
+    );
     assert!(t.store.plan().is_empty(), "pending shards are not repaired");
     verify(&t, 1, 0..1).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(t.shards(0).iter().all(|(_, s)| s.st == St::Stored), "late ACKs land in the committed generation");
+    assert!(
+        t.shards(0).iter().all(|(_, s)| s.st == St::Stored),
+        "late ACKs land in the committed generation"
+    );
     // fewer fast donors than the target: it waits for slow ones rather than committing at K
     for i in 0..4 {
         *t.peers[i].fake.wdelay.lock().unwrap() = Duration::from_secs(1);
@@ -232,12 +295,20 @@ async fn failed_shards_are_rewritten() {
     t.peers[0].fake.fail_writes.store(true, Relaxed);
     write_pages(&t, 2, 0..32).await.unwrap();
     settle().await;
-    let missing = |t: &T| (0..32).flat_map(|p| t.shards(p)).filter(|(_, s)| s.st == St::Missing).count();
+    let missing = |t: &T| {
+        (0..32)
+            .flat_map(|p| t.shards(p))
+            .filter(|(_, s)| s.st == St::Missing)
+            .count()
+    };
     let m = missing(&t);
     assert!(m > 0);
     t.peers[0].fake.fail_writes.store(false, Relaxed);
     t.store.repair_pass().await;
-    assert_eq!((missing(&t), t.store.status().repaired_shards as usize), (0, m));
+    assert_eq!(
+        (missing(&t), t.store.status().repaired_shards as usize),
+        (0, m)
+    );
     assert!(t.store.plan().is_empty());
     verify(&t, 2, 0..32).await;
     t.check_alloc();
@@ -285,12 +356,24 @@ async fn joining_donors_get_missing_indices_fewest_first() {
     t.add();
     settle().await;
     let plan = t.store.plan();
-    assert!(plan.iter().take(6).all(|&(survivors, pno, _)| survivors == 4 && pno < 8), "fewest surviving shards first");
+    assert!(
+        plan.iter()
+            .take(6)
+            .all(|&(survivors, pno, _)| survivors == 4 && pno < 8),
+        "fewest surviving shards first"
+    );
     let gns: Vec<u64> = (0..16).map(|p| t.gn(p)).collect();
     t.store.repair_pass().await;
     settle().await;
-    assert_eq!(t.store.status().live_shards.keys().collect::<Vec<_>>(), [&8]);
-    assert_eq!(gns, (0..16).map(|p| t.gn(p)).collect::<Vec<_>>(), "no re-encode: same generations");
+    assert_eq!(
+        t.store.status().live_shards.keys().collect::<Vec<_>>(),
+        [&8]
+    );
+    assert_eq!(
+        gns,
+        (0..16).map(|p| t.gn(p)).collect::<Vec<_>>(),
+        "no re-encode: same generations"
+    );
     verify(&t, 4, 0..16).await;
     t.check_alloc();
 }
@@ -303,7 +386,9 @@ async fn saturated_donor_is_avoided_and_reads_go_first() {
         write_pages(&t, 5, b * 8..b * 8 + 8).await.unwrap(); // small bursts: the others keep up
     }
     assert!(t.peers[0].link.saturated());
-    let on0 = (0..512).filter(|&p| t.shards(p).iter().any(|(_, s)| s.donor == t.peers[0].id)).count();
+    let on0 = (0..512)
+        .filter(|&p| t.shards(p).iter().any(|(_, s)| s.donor == t.peers[0].id))
+        .count();
     assert_eq!(on0, INFLIGHT, "once saturated, new pages avoid the donor");
     verify(&t, 5, 0..64).await;
     t.peers[0].fake.run.send_replace(true);
@@ -312,12 +397,26 @@ async fn saturated_donor_is_avoided_and_reads_go_first() {
 
     // class priority on one link: queued background and write frames wait behind a read
     let l = Arc::new(Link::new());
-    for (class, op) in [(Class::Bg, OP_WRITE), (Class::Write, OP_WRITE), (Class::Read, OP_READ)] {
+    for (class, op) in [
+        (Class::Bg, OP_WRITE),
+        (Class::Write, OP_WRITE),
+        (Class::Read, OP_READ),
+    ] {
         let l = l.clone();
-        tokio::spawn(async move { l.call(class, op, 0, &[], 0, None, Duration::from_secs(1)).await });
+        tokio::spawn(async move {
+            l.call(class, op, 0, &[], 0, None, Duration::from_secs(1))
+                .await
+        });
     }
     tokio::task::yield_now().await;
-    let chans: Vec<Chan> = [(); 3].map(|_| futures::FutureExt::now_or_never(l.next_out()).flatten().unwrap().0).into();
+    let chans: Vec<Chan> = [(); 3]
+        .map(|_| {
+            futures::FutureExt::now_or_never(l.next_out())
+                .flatten()
+                .unwrap()
+                .0
+        })
+        .into();
     assert_eq!(chans, [Chan::Lossy, Chan::Rel, Chan::Rel]);
 }
 
@@ -344,18 +443,31 @@ async fn late_write_into_reused_slot_is_fenced() {
     // page 0: donor 0's write times out (Missing) but is still on its way
     t.store.write(0, 1, Some(&page(8, 0))).await.unwrap();
     tokio::time::sleep(Duration::from_millis(2100)).await;
-    let (_, s0) = t.shards(0).into_iter().find(|(_, s)| s.donor == slow.id).unwrap();
+    let (_, s0) = t
+        .shards(0)
+        .into_iter()
+        .find(|(_, s)| s.donor == slow.id)
+        .unwrap();
     assert_eq!(s0.st, St::Missing);
     // trimming page 0 frees the slot; page 1 (same shard size) reuses it, then the old write lands on it
     t.store.write(0, 1, None).await.unwrap();
     *slow.fake.wdelay.lock().unwrap() = MS;
     *slow.fake.rdelay.lock().unwrap() = Duration::ZERO; // its (stale) reply arrives first
     t.store.write(1, 1, Some(&page(9, 0))).await.unwrap();
-    let (_, s1) = t.shards(1).into_iter().find(|(_, s)| s.donor == slow.id).unwrap();
+    let (_, s1) = t
+        .shards(1)
+        .into_iter()
+        .find(|(_, s)| s.donor == slow.id)
+        .unwrap();
     assert_eq!((s1.slot, s1.st), (s0.slot, St::Stored));
     tokio::time::sleep(Duration::from_secs(2)).await;
     // 3 other holders silent: 4 good shards remain, and the stale one is rejected
-    let others: Vec<u32> = t.shards(1).iter().map(|(_, s)| s.donor).filter(|&d| d != slow.id).collect();
+    let others: Vec<u32> = t
+        .shards(1)
+        .iter()
+        .map(|(_, s)| s.donor)
+        .filter(|&d| d != slow.id)
+        .collect();
     for &d in &others[..3] {
         t.by_id(d).drop_reads.store(usize::MAX, Relaxed);
     }
@@ -393,8 +505,24 @@ async fn retries_back_off_and_grace_expires_during_slow_repairs() {
     settle().await;
     let l = t.peers[1].link.clone();
     t.peers[1].fake.drop_reads.store(usize::MAX, Relaxed);
-    assert_eq!(l.call(Class::Read, OP_READ, 0, &[], 8, None, Duration::from_secs(2)).await, None);
-    assert_eq!(l.retries.load(Relaxed), 4, "retries after 0.1, 0.3, 0.7, 1.5 s");
+    assert_eq!(
+        l.call(
+            Class::Read,
+            OP_READ,
+            0,
+            &[],
+            8,
+            None,
+            Duration::from_secs(2)
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        l.retries.load(Relaxed),
+        4,
+        "retries after 0.1, 0.3, 0.7, 1.5 s"
+    );
     // one donor lost; every other transport stalls, so each repair waits for the op timeout
     tokio::spawn(t.store.clone().maintain());
     for i in 1..8 {
@@ -402,5 +530,13 @@ async fn retries_back_off_and_grace_expires_during_slow_repairs() {
     }
     t.disconnect(0);
     tokio::time::sleep(Duration::from_secs(12)).await;
-    assert!(!t.store.inner.lock().unwrap().donors.contains_key(&t.peers[0].id), "grace expired while repairs hang");
+    assert!(
+        !t.store
+            .inner
+            .lock()
+            .unwrap()
+            .donors
+            .contains_key(&t.peers[0].id),
+        "grace expired while repairs hang"
+    );
 }

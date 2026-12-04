@@ -113,7 +113,10 @@ impl Link {
             };
             if o.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) {
                 self.canceled.fetch_add(1, Relaxed);
-                self.pending.lock().unwrap().remove(&u32::from_be_bytes(o.frame[4..8].try_into().unwrap()));
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .remove(&u32::from_be_bytes(o.frame[4..8].try_into().unwrap()));
                 continue;
             }
             return Some((o.chan, o.frame));
@@ -153,7 +156,11 @@ impl Link {
         cancel: Option<&Arc<AtomicBool>>,
         t: Duration,
     ) -> Option<Vec<u8>> {
-        let chan = if op == OP_READ { Chan::Lossy } else { Chan::Rel };
+        let chan = if op == OP_READ {
+            Chan::Lossy
+        } else {
+            Chan::Rel
+        };
         tokio::time::timeout(t, async {
             let _permit = self.permits.acquire().await.ok()?;
             for attempt in 0..16 {
@@ -170,8 +177,19 @@ impl Link {
                 }
                 frame.extend_from_slice(payload);
                 // never blocks: each queue holds as many frames as there are permits
-                self.q[class as usize].send(Out { chan, frame, cancel: cancel.cloned() }).await.ok()?;
-                let after = if chan == Chan::Lossy { RETRY * (1 << attempt) } else { t };
+                self.q[class as usize]
+                    .send(Out {
+                        chan,
+                        frame,
+                        cancel: cancel.cloned(),
+                    })
+                    .await
+                    .ok()?;
+                let after = if chan == Chan::Lossy {
+                    RETRY * (1 << attempt)
+                } else {
+                    t
+                };
                 let r = tokio::time::timeout(after, rx).await;
                 self.pending.lock().unwrap().remove(&id);
                 match r {
@@ -211,11 +229,17 @@ impl Alloc {
             Slot { off, size }
         } else if self.bump as u64 + size as u64 <= self.cap as u64 {
             self.bump += size;
-            Slot { off: self.bump - size, size }
+            Slot {
+                off: self.bump - size,
+                size,
+            }
         } else {
             // take a bigger free slot whole (wastes the rest until it is freed)
             let (&s, v) = self.free.range_mut(size..).find(|(_, v)| !v.is_empty())?;
-            Slot { off: v.pop()?, size: s }
+            Slot {
+                off: v.pop()?,
+                size: s,
+            }
         };
         self.used += slot.size as u64;
         Some(slot)
@@ -259,7 +283,11 @@ type Shards = [Option<Shard>; N];
 
 enum Body {
     Fill(u8),
-    Coded { comp: bool, clen: u16, shards: Shards },
+    Coded {
+        comp: bool,
+        clen: u16,
+        shards: Shards,
+    },
 }
 
 struct Page {
@@ -310,7 +338,9 @@ impl Inner {
         let (mut need, mut holders) = (vec![], vec![]);
         for (i, s) in shards.iter().enumerate() {
             match s {
-                Some(s) if s.st != St::Missing && self.donors.contains_key(&s.donor) => holders.push(s.donor),
+                Some(s) if s.st != St::Missing && self.donors.contains_key(&s.donor) => {
+                    holders.push(s.donor)
+                }
                 _ => need.push(i),
             }
         }
@@ -357,7 +387,11 @@ impl Store {
     /// Attaches a peer. Same token as a known donor = reconnect with memory intact (resume).
     pub fn attach(&self, token: &str, cap: u64, label: &str, link: Arc<Link>) -> (u32, bool) {
         let mut g = self.inner.lock().unwrap();
-        if let Some((&id, d)) = g.donors.iter_mut().find(|(_, d)| d.token == token && d.cap == cap) {
+        if let Some((&id, d)) = g
+            .donors
+            .iter_mut()
+            .find(|(_, d)| d.token == token && d.cap == cap)
+        {
             if let Some(old) = d.link.replace(link) {
                 old.fail_all();
             }
@@ -367,8 +401,23 @@ impl Store {
         }
         g.next_donor += 1;
         let id = g.next_donor;
-        let alloc = Alloc { cap: cap as u32, bump: 0, free: BTreeMap::new(), used: 0 };
-        g.donors.insert(id, Donor { token: token.into(), label: label.into(), cap, link: Some(link), down_since: None, alloc });
+        let alloc = Alloc {
+            cap: cap as u32,
+            bump: 0,
+            free: BTreeMap::new(),
+            used: 0,
+        };
+        g.donors.insert(
+            id,
+            Donor {
+                token: token.into(),
+                label: label.into(),
+                cap,
+                link: Some(link),
+                down_since: None,
+                alloc,
+            },
+        );
         info!("donor {id} joined ({} MiB, {label})", cap >> 20);
         (id, false)
     }
@@ -430,8 +479,16 @@ impl Store {
     /// A shard write that was still running at commit time finished.
     fn resolved(&self, pno: u64, gn: u64, i: usize, donor: u32, slot: Slot, ok: bool) {
         let mut g = self.inner.lock().unwrap();
-        if let Some(Page { gn: cur, body: Body::Coded { shards, .. }, .. }) = g.pages.get_mut(&pno) {
-            if let Some(s) = shards[i].as_mut().filter(|s| *cur == gn && s.donor == donor && s.slot == slot) {
+        if let Some(Page {
+            gn: cur,
+            body: Body::Coded { shards, .. },
+            ..
+        }) = g.pages.get_mut(&pno)
+        {
+            if let Some(s) = shards[i]
+                .as_mut()
+                .filter(|s| *cur == gn && s.donor == donor && s.slot == slot)
+            {
                 s.st = if ok { St::Stored } else { St::Missing };
                 return;
             }
@@ -462,14 +519,34 @@ impl Store {
                 .iter()
                 .enumerate()
                 .map(|(i, (_, s, l))| {
-                    let (l, off, ob, payload) = (l.clone(), s.off, obsolete.clone(), fenced(gn, &coded[i]));
-                    async move { (i, l.call(Class::Write, OP_WRITE, off, &payload, payload.len() as u32, Some(&ob), t).await.is_some()) }
+                    let (l, off, ob, payload) =
+                        (l.clone(), s.off, obsolete.clone(), fenced(gn, &coded[i]));
+                    async move {
+                        (
+                            i,
+                            l.call(
+                                Class::Write,
+                                OP_WRITE,
+                                off,
+                                &payload,
+                                payload.len() as u32,
+                                Some(&ob),
+                                t,
+                            )
+                            .await
+                            .is_some(),
+                        )
+                    }
                 })
                 .collect();
             let target = K + (targets.len() - K).div_ceil(2);
             let mut shards: Shards = [None; N];
             for (i, &(donor, slot, _)) in targets.iter().enumerate() {
-                shards[i] = Some(Shard { donor, slot, st: St::Pending });
+                shards[i] = Some(Shard {
+                    donor,
+                    slot,
+                    st: St::Pending,
+                });
             }
             let mut acks = 0;
             while acks < target {
@@ -479,7 +556,17 @@ impl Store {
                 shards[i].as_mut().unwrap().st = if ok { St::Stored } else { St::Missing };
                 acks += ok as usize;
             }
-            let committed = acks >= K && self.commit(pno, gn, Body::Coded { comp, clen: c.len() as u16, shards }, obsolete.clone());
+            let committed = acks >= K
+                && self.commit(
+                    pno,
+                    gn,
+                    Body::Coded {
+                        comp,
+                        clen: c.len() as u16,
+                        shards,
+                    },
+                    obsolete.clone(),
+                );
             if !committed {
                 obsolete.store(true, Relaxed);
                 let mut g = self.inner.lock().unwrap();
@@ -519,7 +606,10 @@ impl Store {
             let cands: Vec<_> = shards
                 .iter()
                 .enumerate()
-                .filter_map(|(i, s)| s.filter(|s| s.st != St::Missing).and_then(|s| Some((i, s.slot, g.live(s.donor)?))))
+                .filter_map(|(i, s)| {
+                    s.filter(|s| s.st != St::Missing)
+                        .and_then(|s| Some((i, s.slot, g.live(s.donor)?)))
+                })
                 .collect();
             (p.gn, comp, clen, cands)
         };
@@ -531,10 +621,25 @@ impl Store {
         let mut running: FuturesUnordered<_> = cands
             .into_iter()
             .map(|(i, s, l)| async move {
-                let parts = (0..n)
-                    .step_by(READ_CHUNK)
-                    .map(|o| l.call(class, OP_READ, s.off + o as u32, &[], READ_CHUNK.min(n - o) as u32, None, t));
-                (i, futures::future::join_all(parts).await.into_iter().collect::<Option<Vec<_>>>().map(|p| p.concat()))
+                let parts = (0..n).step_by(READ_CHUNK).map(|o| {
+                    l.call(
+                        class,
+                        OP_READ,
+                        s.off + o as u32,
+                        &[],
+                        READ_CHUNK.min(n - o) as u32,
+                        None,
+                        t,
+                    )
+                });
+                (
+                    i,
+                    futures::future::join_all(parts)
+                        .await
+                        .into_iter()
+                        .collect::<Option<Vec<_>>>()
+                        .map(|p| p.concat()),
+                )
             })
             .collect();
         let mut got: Vec<Option<Vec<u8>>> = vec![None; N];
@@ -560,8 +665,15 @@ impl Store {
 
     pub async fn read(&self, first: u64, count: u64) -> Result<Vec<u8>, u32> {
         self.c.reads.fetch_add(1, Relaxed);
-        let pages = futures::future::join_all((first..first + count).map(|p| self.read_page(p, Class::Read))).await;
-        let r = pages.into_iter().map(|p| p.map(|p| p.0)).collect::<Result<Vec<_>, u32>>().map(|v| v.concat());
+        let pages = futures::future::join_all(
+            (first..first + count).map(|p| self.read_page(p, Class::Read)),
+        )
+        .await;
+        let r = pages
+            .into_iter()
+            .map(|p| p.map(|p| p.0))
+            .collect::<Result<Vec<_>, u32>>()
+            .map(|v| v.concat());
         if r.is_err() {
             self.c.read_err.fetch_add(1, Relaxed);
         }
@@ -569,7 +681,12 @@ impl Store {
     }
 
     /// data = None writes zeroes (TRIM / WRITE_ZEROES).
-    pub async fn write(self: &Arc<Self>, first: u64, count: u64, data: Option<&[u8]>) -> Result<(), u32> {
+    pub async fn write(
+        self: &Arc<Self>,
+        first: u64,
+        count: u64,
+        data: Option<&[u8]>,
+    ) -> Result<(), u32> {
         self.c.writes.fetch_add(1, Relaxed);
         let zero = [0u8; PAGE];
         let r = futures::future::join_all((0..count).map(|i| {
@@ -616,10 +733,17 @@ impl Store {
     /// Damaged readable pages for which a live donor without a shard of the page exists.
     fn plan(&self) -> Vec<(usize, u64, u64)> {
         let g = self.inner.lock().unwrap();
-        let live: Vec<u32> = g.donors.iter().filter(|(_, d)| d.link.is_some()).map(|(&id, _)| id).collect();
+        let live: Vec<u32> = g
+            .donors
+            .iter()
+            .filter(|(_, d)| d.link.is_some())
+            .map(|(&id, _)| id)
+            .collect();
         let mut plan = vec![];
         for (&pno, p) in &g.pages {
-            let Body::Coded { shards, .. } = &p.body else { continue };
+            let Body::Coded { shards, .. } = &p.body else {
+                continue;
+            };
             let (need, holders) = g.damage(shards);
             if !need.is_empty() && holders.len() >= K && live.iter().any(|d| !holders.contains(d)) {
                 plan.push((holders.len(), pno, p.gn));
@@ -640,7 +764,14 @@ impl Store {
         let len = FENCE + codec::shard_len(c.len(), K);
         let (jobs, obsolete) = {
             let mut g = self.inner.lock().unwrap();
-            let Some(Page { gn: cur, body: Body::Coded { shards, .. }, obsolete }) = g.pages.get(&pno) else { return Ok(()) };
+            let Some(Page {
+                gn: cur,
+                body: Body::Coded { shards, .. },
+                obsolete,
+            }) = g.pages.get(&pno)
+            else {
+                return Ok(());
+            };
             if *cur != gn {
                 return Ok(());
             }
@@ -650,19 +781,48 @@ impl Store {
         };
         let coded = codec::split(&c, K, N - K);
         let t = self.cfg.op_timeout;
-        let results = futures::future::join_all(jobs.into_iter().map(|(i, (donor, slot, link))| {
-            let payload = fenced(gn, &coded[i]);
-            let ob = obsolete.clone();
-            async move {
-                (i, donor, slot, link.call(Class::Bg, OP_WRITE, slot.off, &payload, payload.len() as u32, Some(&ob), t).await.is_some())
-            }
-        }))
-        .await;
+        let results =
+            futures::future::join_all(jobs.into_iter().map(|(i, (donor, slot, link))| {
+                let payload = fenced(gn, &coded[i]);
+                let ob = obsolete.clone();
+                async move {
+                    (
+                        i,
+                        donor,
+                        slot,
+                        link.call(
+                            Class::Bg,
+                            OP_WRITE,
+                            slot.off,
+                            &payload,
+                            payload.len() as u32,
+                            Some(&ob),
+                            t,
+                        )
+                        .await
+                        .is_some(),
+                    )
+                }
+            }))
+            .await;
         let mut g = self.inner.lock().unwrap();
         for (i, donor, slot, ok) in results {
             let swap = match g.pages.get_mut(&pno) {
-                Some(Page { gn: cur, body: Body::Coded { comp: pc, shards, .. }, .. }) if ok && *cur == gn && *pc == comp => {
-                    shards[i].is_none_or(|s| s.st != St::Pending).then(|| shards[i].replace(Shard { donor, slot, st: St::Stored }))
+                Some(Page {
+                    gn: cur,
+                    body:
+                        Body::Coded {
+                            comp: pc, shards, ..
+                        },
+                    ..
+                }) if ok && *cur == gn && *pc == comp => {
+                    shards[i].is_none_or(|s| s.st != St::Pending).then(|| {
+                        shards[i].replace(Shard {
+                            donor,
+                            slot,
+                            st: St::Stored,
+                        })
+                    })
                 }
                 _ => None,
             };
@@ -683,16 +843,27 @@ impl Store {
 
     pub fn status(&self) -> Status {
         let g = self.inner.lock().unwrap();
-        let mut s = Status { device_size: self.cfg.device_size, ..Default::default() };
+        let mut s = Status {
+            device_size: self.cfg.device_size,
+            ..Default::default()
+        };
         for p in g.pages.values() {
             let Body::Coded { shards, .. } = &p.body else {
                 s.pages_filled += !matches!(p.body, Body::Fill(0)) as u64;
                 continue;
             };
             s.pages_coded += 1;
-            let live = shards.iter().flatten().filter(|sh| sh.st != St::Missing && g.live(sh.donor).is_some()).count();
+            let live = shards
+                .iter()
+                .flatten()
+                .filter(|sh| sh.st != St::Missing && g.live(sh.donor).is_some())
+                .count();
             *s.live_shards.entry(live as u8).or_default() += 1;
-            s.stored_bytes += shards.iter().flatten().map(|sh| sh.slot.size as u64).sum::<u64>();
+            s.stored_bytes += shards
+                .iter()
+                .flatten()
+                .map(|sh| sh.slot.size as u64)
+                .sum::<u64>();
             s.pages_pending += shards.iter().flatten().any(|sh| sh.st == St::Pending) as u64;
         }
         s.logical_bytes = (s.pages_coded + s.pages_filled) * PAGE as u64;
@@ -707,7 +878,9 @@ impl Store {
                 cap: d.cap,
                 used: d.alloc.used,
                 state: if d.link.is_some() { "live" } else { "grace" },
-                grace_left: d.down_since.map(|t| self.cfg.grace.saturating_sub(t.elapsed()).as_secs()),
+                grace_left: d
+                    .down_since
+                    .map(|t| self.cfg.grace.saturating_sub(t.elapsed()).as_secs()),
             });
         }
         let c = &self.c;

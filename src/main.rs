@@ -25,7 +25,10 @@ use webrtc::data_channel::DataChannelEvent;
 const SIZES_MIB: [u64; 4] = [64, 128, 256, 512];
 
 fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 struct App {
@@ -57,9 +60,17 @@ async fn main() -> anyhow::Result<()> {
     let router = Router::new()
         .route(
             "/bigmem2/",
-            get(|State(a): State<Arc<App>>| async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], a.page.clone()) }),
+            get(|State(a): State<Arc<App>>| async move {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    a.page.clone(),
+                )
+            }),
         )
-        .route("/bigmem2/api/status", get(|State(a): State<Arc<App>>| async move { Json(a.store.status()) }))
+        .route(
+            "/bigmem2/api/status",
+            get(|State(a): State<Arc<App>>| async move { Json(a.store.status()) }),
+        )
         .route("/bigmem2/offer", post(offer))
         .with_state(app);
     let http = tokio::net::TcpListener::bind(&http_addr).await?;
@@ -115,7 +126,9 @@ async fn donor(a: Arc<App>, p: rtc::Peer, token: String, cap: u64, label: String
     let link = Arc::new(Link::new());
     let (id, resumed) = a.store.attach(&token, cap, &label, link.clone());
     TEXT.lock().unwrap().insert(id, text_tx.clone());
-    let _ = text_tx.send(serde_json::json!({"type": "welcome", "id": id, "resumed": resumed}).to_string()).await;
+    let _ = text_tx
+        .send(serde_json::json!({"type": "welcome", "id": id, "resumed": resumed}).to_string())
+        .await;
 
     let (l, rel, lossy) = (link.clone(), p.rel.clone(), p.lossy.clone());
     let mut tasks = vec![tokio::spawn(async move {
@@ -159,7 +172,10 @@ async fn donor(a: Arc<App>, p: rtc::Peer, token: String, cap: u64, label: String
         _ = bye_rx.recv() => true,
         _ = dead.wait_for(|d| *d) => false,
     };
-    info!("donor {id}: {}", if gone { "bye" } else { "peer connection lost" });
+    info!(
+        "donor {id}: {}",
+        if gone { "bye" } else { "peer connection lost" }
+    );
     for t in tasks {
         t.abort();
     }
