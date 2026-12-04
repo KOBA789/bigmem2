@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     let cfg = store::Config {
         device_size: env::<u64>("BIGMEM2_DEVICE_MIB", 1024) << 20,
         grace: Duration::from_secs(env("BIGMEM2_GRACE_SECS", 60)),
-        op_timeout: Duration::from_millis(env("BIGMEM2_OP_TIMEOUT_MS", 5000)),
+        op_timeout: Duration::from_millis(env("BIGMEM2_OP_TIMEOUT_MS", 15000)),
         write_timeout: Duration::from_millis(env("BIGMEM2_WRITE_TIMEOUT_MS", 30000)),
         hedge: Duration::from_millis(env("BIGMEM2_HEDGE_MS", 300)),
         reserve: env("BIGMEM2_RESERVE", 0.1),
