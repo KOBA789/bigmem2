@@ -563,7 +563,7 @@ impl Store {
 
     /// The page bytes and generation. Asks k+1 shards (Stored before Pending) first, the rest on a
     /// failure or after `hedge`; the first k replies with the right fence win.
-    async fn read_page(&self, pno: u64) -> Result<(Vec<u8>, u64), u32> {
+    async fn read_page(&self, pno: u64, class: Class) -> Result<(Vec<u8>, u64), u32> {
         let (gn, comp, clen, k, m, cands) = {
             let g = self.inner.lock().unwrap();
             let Some(p) = g.pages.get(&pno) else {
@@ -589,7 +589,7 @@ impl Store {
         let sl = codec::shard_len(clen, k);
         let t = self.cfg.op_timeout;
         let ask = |(i, s, l): (usize, Slot, Arc<Link>)| async move {
-            (i, l.call(Class::Read, OP_READ, s.off, &[], (FENCE + sl) as u32, &vec![], t).await)
+            (i, l.call(class, OP_READ, s.off, &[], (FENCE + sl) as u32, &vec![], t).await)
         };
         let mut queue = cands.into_iter();
         let mut running: FuturesUnordered<_> = queue.by_ref().take(k + 1).map(ask).collect();
@@ -636,7 +636,7 @@ impl Store {
         self.c.reads.fetch_add(1, Relaxed);
         let first = off / PAGE as u64;
         let last = (off + len as u64).div_ceil(PAGE as u64);
-        let pages = futures::future::join_all((first..last).map(|p| self.read_page(p))).await;
+        let pages = futures::future::join_all((first..last).map(|p| self.read_page(p, Class::Read))).await;
         let mut buf = Vec::with_capacity((last - first) as usize * PAGE);
         for p in pages {
             match p {
@@ -662,7 +662,7 @@ impl Store {
             let mut page = if b - a == PAGE as u64 {
                 vec![0u8; PAGE]
             } else {
-                self.read_page(p).await?.0 // read-modify-write for partial pages
+                self.read_page(p, Class::Read).await?.0 // read-modify-write for partial pages
             };
             let dst = &mut page[(a - ps) as usize..(b - ps) as usize];
             match data {
@@ -714,7 +714,7 @@ impl Store {
     }
 
     async fn reencode(self: &Arc<Self>, pno: u64, gn: u64) -> Result<(), u32> {
-        let (data, g) = self.read_page(pno).await?;
+        let (data, g) = self.read_page(pno, Class::Bg).await?;
         if g == gn {
             self.write_page(pno, &data, Class::Bg, Some(gn)).await?;
             self.c.reencoded.fetch_add(1, Relaxed);
@@ -725,7 +725,7 @@ impl Store {
     /// Rewrites shards `idx` of generation `gn` (same bytes: LZ4 and RS are deterministic) on donors
     /// holding no other shard of the page, then swaps them into the page if it is still at `gn`.
     async fn repair_shards(self: &Arc<Self>, pno: u64, gn: u64, idx: &[usize]) -> Result<(), u32> {
-        let (data, g) = self.read_page(pno).await?;
+        let (data, g) = self.read_page(pno, Class::Bg).await?;
         if g != gn {
             return Ok(());
         }
