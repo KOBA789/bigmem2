@@ -70,7 +70,7 @@ sudo swapoff /dev/nbd0 && sudo nbd-client -d /dev/nbd0
 
 ```sh
 cargo test --release                            # 決定論的テスト（擬似ドナー + Tokio の仮想時間）、1 秒未満
-cargo build --release && node scripts/run.mjs   # 実ブラウザを使ったスモークテスト（約 12 秒）
+cargo build --release && node scripts/smoke-test.mjs   # 実ブラウザを使ったスモークテスト（約 12 秒）
 ```
 
 スモークテストには `google-chrome`（ヘッドレス）、Node.js 22 以降、`python3`、および libnbd の Python バインディング（`nbd`）が必要。

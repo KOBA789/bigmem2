@@ -1,7 +1,7 @@
 // BIG MEMORY 2 smoke test: real coordinator + headless Chrome tabs as donors (WebRTC over loopback) + libnbd.
 // 5 donors write/read 4 MiB; one drops off the network; reads go on; a new tab joins and gets the missing
 // shards. Own ports (HTTP 28793, NBD 28810); does not touch any deployed instance.
-// Usage: cargo build --release && node scripts/run.mjs        Env: CHROME, PAGES (1024)
+// Usage: cargo build --release && node scripts/smoke-test.mjs        Env: CHROME, PAGES (1024)
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
