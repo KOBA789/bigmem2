@@ -287,14 +287,17 @@ async fn dropped_donor_resume_and_loss() {
 async fn growing_cluster_reencodes_to_wider_shape() {
     let mut t = T::new(1);
     write_pages(&t, 4, 0..16).await;
-    for _ in 0..7 {
+    // donors join one by one: 1+0 → 1+1 → 1+2 → 2+2 → 2+3 → 3+3 → 3+4 → 4+4 (same parity, larger k counts too)
+    for n in 2..=8 {
         t.add();
+        tokio::time::sleep(10 * MS).await; // late ACKs of the last round land (pages with Pending shards wait)
+        t.store.repair_round().await;
+        let s = t.store.status();
+        let (k, m) = codec::shape(n);
+        assert_eq!(s.shapes.keys().collect::<Vec<_>>(), [&format!("{k}+{m}")]);
     }
-    t.store.repair_round().await;
+    assert_eq!(t.store.status().reencoded, 7 * 12); // 4 of 16 pages are same-filled
     settle().await;
-    let s = t.store.status();
-    assert_eq!(s.shapes.keys().collect::<Vec<_>>(), ["4+4"]);
-    assert_eq!(s.reencoded, 12); // 4 of 16 pages are same-filled
     verify(&t, 4, 0..16).await;
     t.check_alloc();
 }

@@ -804,7 +804,7 @@ impl Store {
             if !need.is_empty() {
                 let fix = if n_live - ok >= need.len() { Fix::Shards(need) } else { Fix::Reencode };
                 plan.push((spare, pno, p.gn, fix));
-            } else if upgrades && waiting.is_empty() && want.1 > m && shards.iter().all(|s| s.st == St::Stored) {
+            } else if upgrades && waiting.is_empty() && (want.1, want.0) > (m, k) && shards.iter().all(|s| s.st == St::Stored) {
                 plan.push((100 + spare, pno, p.gn, Fix::Reencode));
             }
         }
