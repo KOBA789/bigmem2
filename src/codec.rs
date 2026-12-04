@@ -43,18 +43,13 @@ pub fn split(data: &[u8], k: usize, m: usize) -> Vec<Vec<u8>> {
             s
         })
         .collect();
-    if m > 0 {
-        ReedSolomon::new(k, m).expect("rs params").encode(&mut shards).expect("rs encode");
-    }
+    ReedSolomon::new(k, m).expect("rs params").encode(&mut shards).expect("rs encode");
     shards
 }
 
 /// Rebuilds the first `clen` bytes from any k of the k+m shards.
 pub fn join(mut shards: Vec<Option<Vec<u8>>>, k: usize, m: usize, clen: usize) -> Option<Vec<u8>> {
     if shards[..k].iter().any(|s| s.is_none()) {
-        if m == 0 {
-            return None;
-        }
         ReedSolomon::new(k, m).ok()?.reconstruct_data(&mut shards).ok()?;
     }
     let mut out: Vec<u8> = shards.into_iter().take(k).flat_map(|s| s.unwrap()).collect();
@@ -62,36 +57,27 @@ pub fn join(mut shards: Vec<Option<Vec<u8>>>, k: usize, m: usize, clen: usize) -
     (out.len() == clen).then_some(out)
 }
 
-/// Erasure shape for n usable donors: k = n/2 (1..=4), m = n-k (<= 4). Availability first: m >= k.
-/// 1 → 1+0, 2 → 1+1, 3 → 1+2, 4 → 2+2, 5 → 2+3, 6 → 3+3, 7 → 3+4, 8+ → 4+4.
-pub fn shape(n: usize) -> (usize, usize) {
-    if n == 0 {
-        return (0, 0);
-    }
-    let k = (n / 2).clamp(1, 4);
-    (k, (n - k).min(4))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_all_shapes_and_losses() {
+    fn roundtrip_any_four_of_eight() {
         let mut page = vec![0u8; PAGE];
         let mut x = 1u64;
         for (i, b) in page.iter_mut().enumerate() {
-            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
             *b = if i < 1000 { x as u8 } else { (i / 64) as u8 };
         }
-        for n in 1..=9 {
-            let (k, m) = shape(n);
-            let (comp, c) = compress(&page);
-            let shards = split(&c, k, m);
-            // drop the first m shards (worst case: data shards lost)
-            let got: Vec<_> = shards.iter().enumerate().map(|(i, s)| (i >= m).then(|| s.clone())).collect();
-            let back = join(got, k, m, c.len()).unwrap();
-            assert_eq!(decompress(comp, &back).unwrap(), page, "n={n}");
+        let (comp, c) = compress(&page);
+        let shards = split(&c, 4, 4);
+        // any 4 of the 8 shards; worst case: all data shards lost
+        for lost in [[0, 1, 2, 3], [4, 5, 6, 7], [0, 2, 5, 7]] {
+            let got: Vec<_> = shards.iter().enumerate().map(|(i, s)| (!lost.contains(&i)).then(|| s.clone())).collect();
+            let back = join(got, 4, 4, c.len()).unwrap();
+            assert_eq!(decompress(comp, &back).unwrap(), page, "lost {lost:?}");
         }
         assert_eq!(same_filled(&[7; PAGE]), Some(7));
         assert_eq!(same_filled(&page), None);
@@ -100,7 +86,12 @@ mod tests {
     #[test]
     fn random_page_is_raw() {
         let mut x = 99u64;
-        let page: Vec<u8> = (0..PAGE).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1); (x >> 33) as u8 }).collect();
+        let page: Vec<u8> = (0..PAGE)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (x >> 33) as u8
+            })
+            .collect();
         let (comp, c) = compress(&page);
         assert!(!comp && c.len() == PAGE);
         assert_eq!(decompress(comp, &c).unwrap(), page);

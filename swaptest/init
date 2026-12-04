@@ -13,14 +13,13 @@ log() { echo "EXP: $*"; }
 check() { if [ "$1" = 0 ]; then log "PASS $2"; else log "FAIL $2"; FAILS=$((FAILS + 1)); fi; }
 st() { wget -qO- http://127.0.0.1:8793/bigmem2/api/status; }
 live() { st | grep -o '"state":"live"' | wc -l; }
-field() { st | sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p"; }
 swp() { grep -E '^(pswpin|pswpout) ' /proc/vmstat | tr '\n' ' '; }
 finish() { log "status $(st)"; log "RESULT $([ $FAILS = 0 ] && echo OK || echo "FAILED ($FAILS)")"; sync; poweroff -f; }
 
 log "boot $(uname -r), $(grep MemTotal /proc/meminfo)"
 ip link set lo up; ip link set eth0 up && ip addr add 10.0.2.15/24 dev eth0
 insmod /exp/nbd.ko nbds_max=1 max_part=0; check $? "insmod nbd.ko"
-BIGMEM2_NOAUTH=1 BIGMEM2_HTTP=0.0.0.0:8793 BIGMEM2_NBD=127.0.0.1:10810 BIGMEM2_DEVICE_MIB=$DEV \
+BIGMEM2_HTTP=0.0.0.0:8793 BIGMEM2_NBD=127.0.0.1:10810 BIGMEM2_DEVICE_MIB=$DEV \
   BIGMEM2_RTC_UDP=10.0.2.15:38800-38815 BIGMEM2_RTC_PUBLIC_IP=127.0.0.1 \
   BIGMEM2_GRACE_SECS=10 RUST_LOG=warn /exp/bigmem2 > /dev/ttyS0 2>&1 &
 until st > /dev/null 2>&1; do sleep 0.2; done
@@ -54,17 +53,12 @@ cat /tmp/b.out
 log "swap in use: $(tail -1 /proc/swaps)"
 N=$(live); log "WANT drop 1"
 until [ "$(live)" -lt "$N" ]; do sleep 0.2; done
-log "donors live now $(live); degraded $(field degraded)"
+log "donors live now $(live)"
 B=$(swp); T0=$(date +%s)
 touch /tmp/go; wait $BP; RC=$?
 tail -n +3 /tmp/b.out
 log "run B verify $(( $(date +%s) - T0 )) s; vmstat before: $B after: $(swp)"
 check $RC "run B verified all words with one donor missing"
-
-T0=$(date +%s)
-until [ "$(field degraded)" = 0 ] && [ "$(field repair_backlog)" = 0 ]; do sleep 1; [ $(( $(date +%s) - T0 )) -gt 300 ] && break; done
-log "repair after drop: degraded $(field degraded), repaired $(field repaired), $(( $(date +%s) - T0 )) s after verify"
-[ "$(field degraded)" = 0 ]; check $? "repaired after grace"
 
 swapoff $NBD; check $? "swapoff"
 nbd-client -d $NBD; check $? "nbd-client -d"

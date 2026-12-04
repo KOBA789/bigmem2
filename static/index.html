@@ -177,11 +177,10 @@ function render(st) {
     ["デバイス", `${fmt(st.logical_bytes)} 書き込み済み / ${fmt(st.device_size)}`],
     ["保存量", `${fmt(st.stored_bytes)}（論理比 ${st.logical_bytes ? (st.stored_bytes / st.logical_bytes).toFixed(2) : "-"}×, 冗長化込み）`],
     ["ページ", `符号化 ${st.pages_coded} / 同値埋め ${st.pages_filled}`],
-    ["符号化形 (k+m)", Object.entries(st.shapes).map(([k, v]) => `${k}: ${v}`).join(", ") || "-"],
-    ["健全性", `劣化 ${st.degraded} / 待機 ${st.waiting_pages} / 読めない ${st.unreadable}`],
-    ["修復", `待ち ${st.repair_backlog} / シャード修復 ${st.repaired_shards} / 再符号化 ${st.reencoded} / 書き込み中 ${st.pages_pending}`],
+    ["生きたシャード数 (4+4)", Object.entries(st.live_shards).map(([n, v]) => `${n}: ${v}`).join(", ") || "-"],
+    ["修復", `待ち ${st.repair_backlog} / 済み ${st.repaired_shards} / 書き込み中 ${st.pages_pending}`],
     ["NBD 要求", `読み ${st.reads} / 書き ${st.writes}（エラー ${st.read_err}/${st.write_err}）`],
-    ["読みの再送", `${st.read_retries}（lossy チャネル） / ヘッジ ${st.hedged}`],
+    ["読みの再送", `${st.read_retries}（lossy チャネル）`],
   ];
   $("cluster").replaceChildren(...rows.flatMap(([k, v]) => [Object.assign(document.createElement("dt"), { textContent: k }), Object.assign(document.createElement("dd"), { textContent: v })]));
   $("donors").replaceChildren(...st.donors.map(d => {

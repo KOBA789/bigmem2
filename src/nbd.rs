@@ -2,7 +2,9 @@
 //! Requests on one connection run concurrently (the kernel client pipelines them); replies go out as
 //! they complete. FLUSH returns at once: a WRITE is only acknowledged after its pages are committed,
 //! and committed means "in donor memory", which is all this volatile device ever offers.
+//! Requests must be whole 4 KiB pages (advertised minimum block size; `nbd-client -b 4096`).
 
+use crate::codec::PAGE;
 use crate::store::{EIO, Store};
 use anyhow::bail;
 use log::{debug, info, warn};
@@ -111,7 +113,7 @@ async fn session(mut s: TcpStream, store: Arc<Store>) -> anyhow::Result<()> {
                 info.extend_from_slice(&TX_FLAGS.to_be_bytes());
                 opt_reply(&mut s, opt, REP_INFO, &info).await?;
                 let mut bs = 3u16.to_be_bytes().to_vec(); // INFO_BLOCK_SIZE
-                for v in [1u32, 4096, MAX_PAYLOAD] {
+                for v in [PAGE as u32, PAGE as u32, MAX_PAYLOAD] {
                     bs.extend_from_slice(&v.to_be_bytes());
                 }
                 opt_reply(&mut s, opt, REP_INFO, &bs).await?;
@@ -169,16 +171,18 @@ async fn transmission(s: TcpStream, store: Arc<Store>) -> anyhow::Result<()> {
         let (store, tx) = (store.clone(), tx.clone());
         tokio::spawn(async move {
             let in_range = off.checked_add(len as u64).is_some_and(|e| e <= size);
+            let (first, count) = (off / PAGE as u64, len as u64 / PAGE as u64);
             let r: Result<Vec<u8>, u32> = if flags & !(CMD_FLAG_FUA | CMD_FLAG_NO_HOLE) != 0 {
                 Err(EINVAL)
             } else {
                 match typ {
                     CMD_FLUSH => Ok(vec![]),
                     _ if !in_range => Err(if typ == CMD_READ { EINVAL } else { ENOSPC }),
+                    _ if (off | len as u64) % PAGE as u64 != 0 => Err(EINVAL), // whole pages only (block size 4096)
                     CMD_READ if len > MAX_PAYLOAD => Err(EINVAL),
-                    CMD_READ => store.read(off, len as usize).await,
-                    CMD_WRITE => store.write(off, len as usize, payload.as_deref()).await.map(|_| vec![]),
-                    CMD_TRIM | CMD_WRITE_ZEROES => store.write(off, len as usize, None).await.map(|_| vec![]),
+                    CMD_READ => store.read(first, count).await,
+                    CMD_WRITE => store.write(first, count, payload.as_deref()).await.map(|_| vec![]),
+                    CMD_TRIM | CMD_WRITE_ZEROES => store.write(first, count, None).await.map(|_| vec![]),
                     _ => Err(EINVAL),
                 }
             };

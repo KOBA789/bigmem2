@@ -2,18 +2,15 @@
 //!
 //! Star topology: browsers (donors) lend a TypedArray to this coordinator over WebRTC DataChannels
 //! (rtc.rs). Signaling is one HTTP POST (non-trickle offer → answer). NBD is served on loopback only.
-//! HTTP may sit behind nginx + Cloudflare Access: then every request must carry a valid Access JWT
-//! (ACCESS_ISSUER/ACCESS_AUD); BIGMEM2_NOAUTH=1 turns that off for local tests.
+//! No authentication: run it on an internal network (or behind an access-controlled proxy).
 
-mod auth;
 mod codec;
 mod nbd;
 mod rtc;
 mod store;
 
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::extract::State;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -34,8 +31,6 @@ fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
 struct App {
     store: Arc<Store>,
     rtc: rtc::Config,
-    auth: Option<auth::Access>,
-    origins: Vec<String>,
     page: String,
 }
 
@@ -47,25 +42,8 @@ async fn main() -> anyhow::Result<()> {
     let cfg = store::Config {
         device_size: env::<u64>("BIGMEM2_DEVICE_MIB", 1024) << 20,
         grace: Duration::from_secs(env("BIGMEM2_GRACE_SECS", 60)),
-        op_timeout: Duration::from_millis(env("BIGMEM2_OP_TIMEOUT_MS", 15000)),
-        write_timeout: Duration::from_millis(env("BIGMEM2_WRITE_TIMEOUT_MS", 30000)),
-        hedge: Duration::from_millis(env("BIGMEM2_HEDGE_MS", 300)),
-        reserve: env("BIGMEM2_RESERVE", 0.1),
-        inflight: env("BIGMEM2_DONOR_INFLIGHT", 256),
-        repair_pages_per_sec: env("BIGMEM2_REPAIR_PPS", 500),
-        retry: store::Retry {
-            min: Duration::from_millis(env("BIGMEM2_LOSSY_RTO_MIN_MS", 50)),
-            max: Duration::from_millis(env("BIGMEM2_LOSSY_RTO_MAX_MS", 2000)),
-        },
+        op_timeout: Duration::from_millis(env("BIGMEM2_OP_TIMEOUT_MS", 10000)),
     };
-    let noauth = std::env::var("BIGMEM2_NOAUTH").as_deref() == Ok("1");
-    let auth = match (std::env::var("ACCESS_ISSUER"), std::env::var("ACCESS_AUD")) {
-        (Ok(i), Ok(a)) if !i.is_empty() && !a.is_empty() => Some(auth::Access::new(i, a)),
-        _ if noauth => None,
-        _ => anyhow::bail!("ACCESS_ISSUER/ACCESS_AUD not set (BIGMEM2_NOAUTH=1 only for local tests)"),
-    };
-    let origins =
-        std::env::var("ALLOWED_ORIGINS").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let rtc = rtc::Config::from_env()?;
     let page = include_str!("../static/index.html").replace("/*ICE_SERVERS*/[]", &rtc.ice_json);
     let store = Store::new(cfg);
@@ -75,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
     let nbd = tokio::net::TcpListener::bind(&nbd_addr).await?;
     tokio::spawn(nbd::serve(nbd, store.clone()));
 
-    let app = Arc::new(App { store, rtc, auth, origins, page });
+    let app = Arc::new(App { store, rtc, page });
     let router = Router::new()
         .route(
             "/bigmem2/",
@@ -83,26 +61,15 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/bigmem2/api/status", get(|State(a): State<Arc<App>>| async move { Json(a.store.status()) }))
         .route("/bigmem2/offer", post(offer))
-        .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
     let http = tokio::net::TcpListener::bind(&http_addr).await?;
-    info!("http {http_addr} (/bigmem2/), nbd {nbd_addr}, auth {}", if noauth { "OFF" } else { "Cloudflare Access" });
+    info!("http {http_addr} (/bigmem2/), nbd {nbd_addr}");
     axum::serve(http, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
     Ok(())
-}
-
-async fn guard(State(a): State<Arc<App>>, headers: HeaderMap, req: Request, next: Next) -> Response {
-    if let Some(auth) = &a.auth {
-        if let Err(why) = auth.verify(&headers).await {
-            warn!("auth rejected: {why}");
-            return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-        }
-    }
-    next.run(req).await
 }
 
 #[derive(serde::Deserialize)]
@@ -115,11 +82,7 @@ struct Hello {
 
 /// POST /bigmem2/offer {token, mib, label, offer} → answer. The donor joins once both channels are open.
 /// The same token again (same page, new peer connection) resumes a donor in grace with its memory.
-async fn offer(State(a): State<Arc<App>>, headers: HeaderMap, Json(h): Json<Hello>) -> Response {
-    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !a.origins.is_empty() && !a.origins.iter().any(|o| o == origin) {
-        return (StatusCode::FORBIDDEN, "origin").into_response();
-    }
+async fn offer(State(a): State<Arc<App>>, Json(h): Json<Hello>) -> Response {
     if !(16..=64).contains(&h.token.len()) || !SIZES_MIB.contains(&h.mib) {
         return (StatusCode::BAD_REQUEST, "bad hello").into_response();
     }
@@ -149,7 +112,7 @@ static TEXT: Mutex<BTreeMap<u32, mpsc::Sender<String>>> = Mutex::new(BTreeMap::n
 /// Runs one connected donor until its peer connection dies or it says bye.
 async fn donor(a: Arc<App>, p: rtc::Peer, token: String, cap: u64, label: String) {
     let (text_tx, mut text_rx) = mpsc::channel::<String>(4);
-    let link = Arc::new(Link::new(a.store.cfg.retry, a.store.cfg.inflight));
+    let link = Arc::new(Link::new());
     let (id, resumed) = a.store.attach(&token, cap, &label, link.clone());
     TEXT.lock().unwrap().insert(id, text_tx.clone());
     let _ = text_tx.send(serde_json::json!({"type": "welcome", "id": id, "resumed": resumed}).to_string()).await;
