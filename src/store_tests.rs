@@ -38,6 +38,7 @@ fn cfg() -> Config {
         device_size: 64 << 20,
         grace: Duration::from_secs(10),
         op_timeout: Duration::from_secs(2),
+        write_timeout: Duration::from_secs(2),
         hedge: 300 * MS,
         reserve: 0.1,
         inflight: 16,
@@ -343,7 +344,7 @@ async fn superseded_generation_cancels_queued_writes() {
 async fn late_write_into_reused_slot_is_fenced() {
     let t = T::new(8);
     let slow = &t.peers[0];
-    *slow.fake.wdelay.lock().unwrap() = Duration::from_secs(3); // longer than op_timeout
+    *slow.fake.wdelay.lock().unwrap() = Duration::from_secs(3); // longer than write_timeout
     // page 0: donor 0's write times out (Missing, slot freed) but is still on its way
     t.store.write(0, PAGE, Some(&page(8, 0))).await.unwrap();
     tokio::time::sleep(Duration::from_millis(2100)).await;

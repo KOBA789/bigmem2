@@ -33,7 +33,11 @@ pub struct Config {
     pub device_size: u64,
     /// How long a disconnected donor keeps its shards (it may come back with its memory intact).
     pub grace: Duration,
+    /// Reads: lossy channel, retried within this time.
     pub op_timeout: Duration,
+    /// Writes: reliable channel (SCTP retransmits with a 1 s minimum RTO and backoff, so loss can delay a
+    /// write by seconds). A dropped peer fails its writes at once; this only bounds a hung one.
+    pub write_timeout: Duration,
     /// Reads ask k+1 shards first, the rest after this delay (or as soon as one fails).
     pub hedge: Duration,
     /// NBD writes leave this fraction of every donor free (repair may use it).
@@ -506,7 +510,7 @@ impl Store {
         let (comp, c) = codec::compress(data);
         for _attempt in 0..2 {
             let (k, m, targets) = self.place(c.len(), class)?;
-            let t = self.cfg.op_timeout;
+            let t = self.cfg.write_timeout;
             let mut running: FuturesUnordered<_> = targets
                 .iter()
                 .zip(codec::split(&c, k, m))
@@ -747,7 +751,7 @@ impl Store {
             };
             holders.push(donor);
             let payload = fenced(gn, &shards[i]);
-            let ok = link.call(Class::Bg, OP_WRITE, slot.off, &payload, payload.len() as u32, &cancel, self.cfg.op_timeout).await.is_some();
+            let ok = link.call(Class::Bg, OP_WRITE, slot.off, &payload, payload.len() as u32, &cancel, self.cfg.write_timeout).await.is_some();
             let mut g = self.inner.lock().unwrap();
             match g.pages.get_mut(&pno) {
                 Some(Page { gn: cur, body: Body::Coded { shards, .. }, .. }) if ok && *cur == gn && shards[i].st != St::Pending => {
