@@ -35,7 +35,7 @@ const OP_WRITE: u8 = 2;
 /// Requests queued or in flight per donor; beyond that callers wait and placement avoids the donor.
 const INFLIGHT: usize = 256;
 /// Lossy reads ask at most this many bytes per message, so a reply fits one SCTP packet.
-const READ_CHUNK: usize = 1024;
+const READ_CHUNK: usize = 1100;
 /// First lossy-read retry after this, then doubling.
 const RETRY: Duration = Duration::from_millis(100);
 const REPAIR_CONCURRENCY: usize = 4;
