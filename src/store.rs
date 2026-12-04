@@ -352,6 +352,11 @@ pub struct Store {
     wake: Notify,
 }
 
+/// Donors holding a shard of the page other than `idx` (a donor whose only shard failed may take it again).
+fn holders(shards: &[Shard], idx: &[usize]) -> Vec<u32> {
+    shards.iter().enumerate().filter(|(i, _)| !idx.contains(i)).map(|(_, s)| s.donor).collect()
+}
+
 fn fenced(gn: u64, shard: &[u8]) -> Vec<u8> {
     [&gn.to_be_bytes()[..], shard].concat()
 }
@@ -724,7 +729,7 @@ impl Store {
                 Some(Page { gn: cur, body: Body::Coded { comp: pc, clen, k, m, shards }, obsolete })
                     if *cur == gn && *pc == comp && *clen as usize == c.len() =>
                 {
-                    (*k as usize, *m as usize, shards.iter().map(|s| s.donor).collect::<Vec<_>>(), vec![obsolete.clone()])
+                    (*k as usize, *m as usize, holders(shards, idx), vec![obsolete.clone()])
                 }
                 _ => return Ok(()),
             }

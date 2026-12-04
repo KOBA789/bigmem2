@@ -238,7 +238,7 @@ async fn commit_at_target_then_late_ack_without_repair() {
 
 #[tokio::test(start_paused = true)]
 async fn failed_shards_are_repaired_in_place() {
-    let t = T::new(9);
+    let t = T::new(8);
     t.peers[0].fake.fail_writes.store(true, Relaxed);
     write_pages(&t, 2, 0..32).await;
     settle().await;
