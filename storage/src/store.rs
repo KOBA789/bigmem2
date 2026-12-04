@@ -34,10 +34,6 @@ const OP_READ: u8 = 1;
 const OP_WRITE: u8 = 2;
 /// Requests queued or in flight per donor; beyond that callers wait and placement avoids the donor.
 const INFLIGHT: usize = 256;
-/// Lossy reads ask at most this many bytes per message, so a reply fits one SCTP packet.
-const READ_CHUNK: usize = 1100;
-/// First lossy-read retry after this, then doubling.
-const RETRY: Duration = Duration::from_millis(100);
 const REPAIR_CONCURRENCY: usize = 4;
 
 pub struct Config {
@@ -49,14 +45,6 @@ pub struct Config {
 
 // ---- donor link ------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Chan {
-    /// reliable DataChannel: writes
-    Rel,
-    /// unordered, maxRetransmits 0: reads
-    Lossy,
-}
-
 /// Traffic classes, sent in this order: reads, NBD writes, background (repair).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Class {
@@ -66,7 +54,6 @@ enum Class {
 }
 
 struct Out {
-    chan: Chan,
     frame: Vec<u8>,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -80,7 +67,6 @@ pub struct Link {
     permits: Semaphore,
     pending: Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>,
     next: AtomicU32,
-    pub retries: AtomicU64,
     pub canceled: AtomicU64,
 }
 
@@ -93,14 +79,13 @@ impl Link {
             permits: Semaphore::new(INFLIGHT),
             pending: Mutex::default(),
             next: AtomicU32::new(1),
-            retries: AtomicU64::new(0),
             canceled: AtomicU64::new(0),
         }
     }
 
     /// Next frame to transmit, by class priority. Frames made obsolete while queued are dropped here
     /// (their caller sees a failure).
-    pub async fn next_out(&self) -> Option<(Chan, Vec<u8>)> {
+    pub async fn next_out(&self) -> Option<Vec<u8>> {
         let mut g = self.rx.lock().await;
         let [r, w, b] = &mut *g;
         loop {
@@ -119,7 +104,7 @@ impl Link {
                     .remove(&u32::from_be_bytes(o.frame[4..8].try_into().unwrap()));
                 continue;
             }
-            return Some((o.chan, o.frame));
+            return Some(o.frame);
         }
     }
 
@@ -144,8 +129,7 @@ impl Link {
         self.permits.available_permits() == 0
     }
 
-    /// Writes go once on the reliable channel; reads go on the lossy one and are retried after
-    /// RETRY, 2×RETRY, … until `t`.
+    /// Sends one request on the reliable channel and waits up to `t` for its reply.
     async fn call(
         &self,
         class: Class,
@@ -156,53 +140,39 @@ impl Link {
         cancel: Option<&Arc<AtomicBool>>,
         t: Duration,
     ) -> Option<Vec<u8>> {
-        let chan = if op == OP_READ {
-            Chan::Lossy
-        } else {
-            Chan::Rel
-        };
+        let id = self.next.fetch_add(1, Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let _waiter = Waiter(self, id); // removes the waiter however this call ends (incl. drop)
         tokio::time::timeout(t, async {
             let _permit = self.permits.acquire().await.ok()?;
-            for attempt in 0..16 {
-                if attempt > 0 {
-                    self.retries.fetch_add(1, Relaxed);
-                }
-                let id = self.next.fetch_add(1, Relaxed);
-                let (tx, rx) = oneshot::channel();
-                self.pending.lock().unwrap().insert(id, tx);
-                let mut frame = Vec::with_capacity(16 + payload.len());
-                frame.extend_from_slice(&[op, 0, 0, 0]);
-                for v in [id, off, len] {
-                    frame.extend_from_slice(&v.to_be_bytes());
-                }
-                frame.extend_from_slice(payload);
-                // never blocks: each queue holds as many frames as there are permits
-                self.q[class as usize]
-                    .send(Out {
-                        chan,
-                        frame,
-                        cancel: cancel.cloned(),
-                    })
-                    .await
-                    .ok()?;
-                let after = if chan == Chan::Lossy {
-                    RETRY * (1 << attempt)
-                } else {
-                    t
-                };
-                let r = tokio::time::timeout(after, rx).await;
-                self.pending.lock().unwrap().remove(&id);
-                match r {
-                    Ok(r) => return r.ok(),             // reply, or error/canceled/link failed
-                    Err(_) if chan == Chan::Lossy => {} // lost on the lossy channel: retry
-                    Err(_) => return None,
-                }
+            let mut frame = Vec::with_capacity(16 + payload.len());
+            frame.extend_from_slice(&[op, 0, 0, 0]);
+            for v in [id, off, len] {
+                frame.extend_from_slice(&v.to_be_bytes());
             }
-            None
+            frame.extend_from_slice(payload);
+            // never blocks: each queue holds as many frames as there are permits
+            self.q[class as usize]
+                .send(Out {
+                    frame,
+                    cancel: cancel.cloned(),
+                })
+                .await
+                .ok()?;
+            rx.await.ok() // reply, or error/canceled/link failed
         })
         .await
         .ok()
         .flatten()
+    }
+}
+
+struct Waiter<'a>(&'a Link, u32);
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -621,25 +591,8 @@ impl Store {
         let mut running: FuturesUnordered<_> = cands
             .into_iter()
             .map(|(i, s, l)| async move {
-                let parts = (0..n).step_by(READ_CHUNK).map(|o| {
-                    l.call(
-                        class,
-                        OP_READ,
-                        s.off + o as u32,
-                        &[],
-                        READ_CHUNK.min(n - o) as u32,
-                        None,
-                        t,
-                    )
-                });
-                (
-                    i,
-                    futures::future::join_all(parts)
-                        .await
-                        .into_iter()
-                        .collect::<Option<Vec<_>>>()
-                        .map(|p| p.concat()),
-                )
+                let r = l.call(class, OP_READ, s.off, &[], n as u32, None, t);
+                (i, r.await)
             })
             .collect();
         let mut got: Vec<Option<Vec<u8>>> = vec![None; N];
@@ -869,7 +822,6 @@ impl Store {
         s.logical_bytes = (s.pages_coded + s.pages_filled) * PAGE as u64;
         for (&id, d) in &g.donors {
             if let Some(l) = &d.link {
-                s.read_retries += l.retries.load(Relaxed);
                 s.canceled += l.canceled.load(Relaxed);
             }
             s.donors.push(DonorStatus {
@@ -924,7 +876,6 @@ pub struct Status {
     pub read_err: u64,
     pub write_err: u64,
     pub fence_rejects: u64,
-    read_retries: u64,
     pub canceled: u64,
     pub stale: u64,
 }

@@ -1,7 +1,7 @@
 // One donor: lends a TypedArray to the storage server over WebRTC.
-// Lifecycle: start() → offer/answer via the control server → both DataChannels open → hello on "rel"
-// → welcome. Frames are served whenever memory is held: on unordered channels a request may overtake
-// the welcome. A lost connection reconnects with the same token, so the storage server resumes this
+// Lifecycle: start() → offer/answer via the control server → DataChannel "rel" opens → hello → welcome.
+// Frames are served whenever memory is held: on the unordered channel a request may overtake the
+// welcome. A lost connection reconnects with the same token, so the storage server resumes this
 // donor (with its data) within its grace time; stop() says bye and gives the memory back.
 import { READ, WRITE, REPLY, EINVAL, decode, encode } from "./protocol.js";
 
@@ -41,13 +41,9 @@ export class Donor {
     this.onState("接続中…");
     const pc = new RTCPeerConnection({ iceServers: this.iceServers });
     const rel = pc.createDataChannel("rel", { ordered: false }); // reliable; unordered avoids head-of-line blocking
-    const lossy = pc.createDataChannel("lossy", { ordered: false, maxRetransmits: 0 });
-    let open = 0;
-    for (const dc of [rel, lossy]) {
-      dc.binaryType = "arraybuffer";
-      dc.onmessage = e => typeof e.data === "string" ? this.#text(e.data) : this.#frame(dc, e.data);
-      dc.onopen = () => ++open === 2 && this.#hello(pc, rel);
-    }
+    rel.binaryType = "arraybuffer";
+    rel.onmessage = e => typeof e.data === "string" ? this.#text(e.data) : this.#frame(rel, e.data);
+    rel.onopen = () => this.#hello(pc, rel);
     pc.onconnectionstatechange = () => ["failed", "disconnected", "closed"].includes(pc.connectionState) && this.#lost(pc);
     this.#peer = { pc, rel };
     try {

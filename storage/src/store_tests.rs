@@ -14,7 +14,7 @@ struct Fake {
     /// reply (and, for writes, land) after this long
     rdelay: Mutex<Duration>,
     wdelay: Mutex<Duration>,
-    /// silently drop this many upcoming read frames (lossy channel)
+    /// silently ignore this many upcoming read frames (an unresponsive donor)
     drop_reads: AtomicUsize,
     fail_writes: AtomicBool,
     /// false = the transport stops taking frames (queue fills up)
@@ -38,21 +38,13 @@ fn serve(fake: Arc<Fake>, link: Arc<Link>) -> JoinHandle<()> {
         let mut run = fake.run.subscribe();
         loop {
             let _ = run.wait_for(|r| *r).await;
-            let Some((chan, f)) = link.next_out().await else {
+            let Some(f) = link.next_out().await else {
                 return;
             };
             let (op, off, len) = (
                 f[0],
                 u32::from_be_bytes(f[8..12].try_into().unwrap()) as usize,
                 u32::from_be_bytes(f[12..16].try_into().unwrap()) as usize,
-            );
-            assert_eq!(
-                chan,
-                if op == OP_READ {
-                    Chan::Lossy
-                } else {
-                    Chan::Rel
-                }
             );
             if op == OP_READ && fake.drop_reads.load(Relaxed) > 0 {
                 fake.drop_reads.fetch_sub(1, Relaxed);
@@ -409,15 +401,12 @@ async fn saturated_donor_is_avoided_and_reads_go_first() {
         });
     }
     tokio::task::yield_now().await;
-    let chans: Vec<Chan> = [(); 3]
-        .map(|_| {
-            futures::FutureExt::now_or_never(l.next_out())
-                .flatten()
-                .unwrap()
-                .0
-        })
-        .into();
-    assert_eq!(chans, [Chan::Lossy, Chan::Rel, Chan::Rel]);
+    let ops = [(); 3].map(|_| {
+        futures::FutureExt::now_or_never(l.next_out())
+            .flatten()
+            .unwrap()[0]
+    });
+    assert_eq!(ops, [OP_READ, OP_WRITE, OP_WRITE]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -499,7 +488,7 @@ async fn racing_writes_newest_generation_wins() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn retries_back_off_and_grace_expires_during_slow_repairs() {
+async fn unanswered_calls_leave_no_waiters_and_grace_expires_during_slow_repairs() {
     let mut t = T::new(8);
     write_pages(&t, 13, 0..64).await.unwrap();
     settle().await;
@@ -518,11 +507,18 @@ async fn retries_back_off_and_grace_expires_during_slow_repairs() {
         .await,
         None
     );
-    assert_eq!(
-        l.retries.load(Relaxed),
-        4,
-        "retries after 0.1, 0.3, 0.7, 1.5 s"
+    // a caller that gives up early (dropped future) removes its waiter too
+    let early = l.call(
+        Class::Read,
+        OP_READ,
+        0,
+        &[],
+        8,
+        None,
+        Duration::from_secs(2),
     );
+    assert!(tokio::time::timeout(MS, early).await.is_err());
+    assert!(l.pending.lock().unwrap().is_empty());
     // one donor lost; every other transport stalls, so each repair waits for the op timeout
     tokio::spawn(t.store.clone().maintain());
     for i in 1..8 {

@@ -101,7 +101,6 @@ function render({ status: st, connected, stale, age_ms, error }) {
     ["有効シャード数 (4+4)", Object.entries(st.live_shards).map(([n, v]) => `${n}: ${v}`).join(", ") || "-"],
     ["修復", `待機中 ${st.repair_backlog} / 修復済み ${st.repaired_shards} / 書き込み中 ${st.pages_pending}`],
     ["NBD リクエスト", `読み込み ${st.reads} / 書き込み ${st.writes}（エラー ${st.read_err} / ${st.write_err}）`],
-    ["読み込み再送", `${st.read_retries} 回（lossy チャネル）`],
   );
   $("cluster").replaceChildren(...rows.flatMap(([k, v]) => [Object.assign(document.createElement("dt"), { textContent: k }), Object.assign(document.createElement("dd"), { textContent: v })]));
   $("donors").replaceChildren(...donors.map(d => {

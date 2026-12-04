@@ -27,13 +27,13 @@ The storage server dials `--control-url` (e.g. `ws://host:8793/api/storage`) and
 
 `id` correlates an answer with its offer. Signaling carries only SDP; donor identity is sent over WebRTC.
 
-## Donor page ↔ storage server (WebRTC DataChannels)
+## Donor page ↔ storage server (WebRTC DataChannel)
 
-The page creates two unordered channels: `rel` (reliable) and `lossy` (`maxRetransmits: 0`).
+The page creates one reliable, unordered channel `rel`; it carries JSON control (text) and binary frames.
 
-1. When both are open, the page sends on `rel`: `{"type":"hello","token":"<16–64 chars>","capacity":<bytes>,"label":"..."}`. `capacity` is 64, 128, 256 or 512 MiB. `token` is random per page load; the same token from a new connection resumes a donor still in its grace period, with its memory.
-2. The storage server answers `{"type":"welcome","id":N,"resumed":bool}` and only then sends requests. Channels are unordered, so a request may arrive before the welcome; the page serves requests as soon as it holds memory. A missing or invalid hello within 10 s closes the connection.
-3. Other JSON on `rel`: page → storage `{"type":"bye"}` (drop me now; memory is gone) and `{"type":"path",...}` (selected ICE pair, logged only).
+1. When it is open, the page sends `{"type":"hello","token":"<16–64 chars>","capacity":<bytes>,"label":"..."}`. `capacity` is 64, 128, 256 or 512 MiB. `token` is random per page load; the same token from a new connection resumes a donor still in its grace period, with its memory.
+2. The storage server answers `{"type":"welcome","id":N,"resumed":bool}` and only then sends requests. The channel is unordered, so a request may arrive before the welcome; the page serves requests as soon as it holds memory. A missing or invalid hello within 10 s closes the connection.
+3. Other JSON: page → storage `{"type":"bye"}` (drop me now; memory is gone) and `{"type":"path",...}` (selected ICE pair, logged only).
 
 Binary frames (big-endian, 16-byte header):
 
@@ -41,4 +41,4 @@ Binary frames (big-endian, 16-byte header):
 op u8 | status u8 | 0 u16 | id u32 | offset u32 | len u32 | payload
 ```
 
-`op` is `READ = 1` (no payload) or `WRITE = 2` (`len` payload bytes) at byte `offset` of the donor's memory. The reply has `op | 0x80`, the same `id`, `offset`, `len`, `status` 0 or `EINVAL = 22`, and for a successful read `len` payload bytes. Writes go on `rel`, reads on `lossy` (the storage server retries lost ones); a reply goes back on the channel of its request.
+`op` is `READ = 1` (no payload) or `WRITE = 2` (`len` payload bytes) at byte `offset` of the donor's memory. The reply has `op | 0x80`, the same `id`, `offset`, `len`, `status` 0 or `EINVAL = 22`, and for a successful read `len` payload bytes.

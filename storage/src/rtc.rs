@@ -1,8 +1,7 @@
 //! WebRTC donor transport (webrtc-rs).
 //!
 //! Signaling is one non-trickle offer/answer relayed by the control server (control.rs). The page opens
-//! two DataChannels: "rel" (reliable, unordered: writes and JSON control) and "lossy" (unordered,
-//! maxRetransmits 0: reads, retried by `store::Link`).
+//! one reliable, unordered DataChannel "rel" for reads, writes and JSON control.
 
 use anyhow::Context;
 use log::info;
@@ -77,11 +76,10 @@ impl Config {
     }
 }
 
-/// An established peer: the two open channels and a flag that turns true when the peer is gone.
+/// An established peer: the open channel and a flag that turns true when the peer is gone.
 pub struct Peer {
     pub pc: Arc<dyn PeerConnection>,
     pub rel: Arc<dyn DataChannel>,
-    pub lossy: Arc<dyn DataChannel>,
     pub dead: watch::Receiver<bool>,
 }
 
@@ -114,8 +112,8 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-/// Answers the page's offer. Returns the answer and a future that yields the peer once both channels
-/// are open.
+/// Answers the page's offer. Returns the answer and a future that yields the peer once its channel
+/// is open.
 pub async fn answer(
     cfg: &Config,
     offer: RTCSessionDescription,
@@ -157,25 +155,19 @@ pub async fn answer(
         .context("no local description")?;
     let pc: Arc<dyn PeerConnection> = Arc::new(pc);
     let ready = async move {
-        let (mut rel, mut lossy) = (None, None);
-        while rel.is_none() || lossy.is_none() {
-            // on_data_channel fires for the page-created channels once they are open
-            let dc = channels_rx
-                .recv()
-                .await
-                .context("peer closed before channels opened")?;
-            match dc.label().await?.as_str() {
-                "rel" => rel = Some(dc),
-                "lossy" => lossy = Some(dc),
-                l => anyhow::bail!("unexpected channel {l}"),
-            }
+        // on_data_channel fires for the page-created channel once it is open
+        let rel = channels_rx
+            .recv()
+            .await
+            .context("peer closed before the channel opened")?;
+        match rel.label().await?.as_str() {
+            "rel" => Ok(Peer {
+                pc,
+                rel,
+                dead: dead_rx,
+            }),
+            l => anyhow::bail!("unexpected channel {l}"),
         }
-        Ok(Peer {
-            pc,
-            rel: rel.unwrap(),
-            lossy: lossy.unwrap(),
-            dead: dead_rx,
-        })
     };
     Ok((local, ready))
 }

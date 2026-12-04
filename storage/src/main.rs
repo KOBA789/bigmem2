@@ -14,7 +14,7 @@ use log::{info, warn};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use store::{Chan, Link, Store};
+use store::{Link, Store};
 use tokio::sync::mpsc;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::RTCSessionDescription;
@@ -88,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Answers a donor's offer. The donor joins once both channels are open and it has said hello.
+/// Answers a donor's offer. The donor joins once its channel is open and it has said hello.
 pub async fn offer(
     a: Arc<App>,
     offer: RTCSessionDescription,
@@ -168,18 +168,17 @@ async fn donor(a: Arc<App>, p: rtc::Peer) {
     let welcome = serde_json::json!({"type": "welcome", "id": id, "resumed": resumed});
     let _ = p.rel.send_text(&welcome.to_string()).await;
 
-    let (l, rel, lossy) = (link.clone(), p.rel.clone(), p.lossy.clone());
+    let (l, rel) = (link.clone(), p.rel.clone());
     let mut tasks = vec![tokio::spawn(async move {
-        while let Some((chan, b)) = l.next_out().await {
-            let dc = if chan == Chan::Rel { &rel } else { &lossy };
-            if dc.send(bytes::BytesMut::from(&b[..])).await.is_err() {
+        while let Some(b) = l.next_out().await {
+            if rel.send(bytes::BytesMut::from(&b[..])).await.is_err() {
                 break;
             }
         }
     })];
     let (bye_tx, mut bye_rx) = mpsc::channel::<()>(1);
-    for dc in [p.rel.clone(), p.lossy.clone()] {
-        let (link, bye_tx) = (link.clone(), bye_tx.clone());
+    {
+        let (dc, link, bye_tx) = (p.rel.clone(), link.clone(), bye_tx.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(ev) = dc.poll().await {
                 match ev {
