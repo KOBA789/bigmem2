@@ -1,7 +1,7 @@
 //! BIG MEMORY 2: a block device whose pages live, erasure coded, in browser tabs.
 //!
 //! Star topology: browsers (donors) lend a TypedArray to this coordinator over WebRTC DataChannels
-//! (rtc.rs). Signaling is one HTTP POST (non-trickle offer → answer). NBD is served on loopback only.
+//! (rtc.rs). Signaling is one HTTP POST (non-trickle offer → answer). NBD defaults to loopback.
 //! No authentication: run it on an internal network (or behind an access-controlled proxy).
 
 mod codec;
@@ -16,6 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use log::{info, warn};
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::{Chan, Link, Store};
@@ -24,11 +25,39 @@ use webrtc::data_channel::DataChannelEvent;
 
 const SIZES_MIB: [u64; 4] = [64, 128, 256, 512];
 
-fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
-    std::env::var(k)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(d)
+/// Pool memory from browser tabs over WebRTC and serve it as an NBD block device.
+#[derive(clap::Parser)]
+#[command(version)]
+struct Args {
+    /// HTTP listen address (donor page, signaling, status). No auth: trusted networks only
+    #[arg(long, env = "BIGMEM2_HTTP", default_value = "0.0.0.0:8793")]
+    http: SocketAddr,
+    /// NBD listen address (keep on loopback)
+    #[arg(long, env = "BIGMEM2_NBD", default_value = "127.0.0.1:10810")]
+    nbd: SocketAddr,
+    /// Virtual device size in MiB (thin-provisioned)
+    #[arg(long, env = "BIGMEM2_DEVICE_MIB", default_value_t = 1024)]
+    device_mib: u64,
+    /// Seconds before a disconnected donor is dropped
+    #[arg(long, env = "BIGMEM2_GRACE_SECS", default_value_t = 60)]
+    grace_secs: u64,
+    /// Per-operation timeout in milliseconds
+    #[arg(long, env = "BIGMEM2_OP_TIMEOUT_MS", default_value_t = 10000)]
+    op_timeout_ms: u64,
+    /// WebRTC UDP bind addresses, IP:PORT or IP:LO-HI (a free port from the range per peer)
+    #[arg(
+        long,
+        env = "BIGMEM2_RTC_UDP",
+        value_delimiter = ',',
+        default_value = "0.0.0.0:0"
+    )]
+    rtc_udp: Vec<String>,
+    /// IP to advertise instead of the bound one (1:1 NAT, port forward)
+    #[arg(long, env = "BIGMEM2_RTC_PUBLIC_IP")]
+    rtc_public_ip: Option<IpAddr>,
+    /// JSON array of RTCIceServer (STUN/TURN), also passed to the donor page
+    #[arg(long, env = "BIGMEM2_ICE_SERVERS", default_value = "[]")]
+    ice_servers: String,
 }
 
 struct App {
@@ -39,27 +68,26 @@ struct App {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = <Args as clap::Parser>::parse();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let http_addr: String = env("BIGMEM2_HTTP", "127.0.0.1:8793".to_string());
-    let nbd_addr: String = env("BIGMEM2_NBD", "127.0.0.1:10810".to_string());
     let cfg = store::Config {
-        device_size: env::<u64>("BIGMEM2_DEVICE_MIB", 1024) << 20,
-        grace: Duration::from_secs(env("BIGMEM2_GRACE_SECS", 60)),
-        op_timeout: Duration::from_millis(env("BIGMEM2_OP_TIMEOUT_MS", 10000)),
+        device_size: args.device_mib << 20,
+        grace: Duration::from_secs(args.grace_secs),
+        op_timeout: Duration::from_millis(args.op_timeout_ms),
     };
-    let rtc = rtc::Config::from_env()?;
+    let rtc = rtc::Config::new(args.ice_servers, args.rtc_udp, args.rtc_public_ip)?;
     let page = include_str!("../static/index.html").replace("/*ICE_SERVERS*/[]", &rtc.ice_json);
     let store = Store::new(cfg);
     tokio::spawn(store.clone().maintain());
     tokio::spawn(broadcast(store.clone()));
 
-    let nbd = tokio::net::TcpListener::bind(&nbd_addr).await?;
+    let nbd = tokio::net::TcpListener::bind(args.nbd).await?;
     tokio::spawn(nbd::serve(nbd, store.clone()));
 
     let app = Arc::new(App { store, rtc, page });
     let router = Router::new()
         .route(
-            "/bigmem2/",
+            "/",
             get(|State(a): State<Arc<App>>| async move {
                 (
                     [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -68,13 +96,13 @@ async fn main() -> anyhow::Result<()> {
             }),
         )
         .route(
-            "/bigmem2/api/status",
+            "/status",
             get(|State(a): State<Arc<App>>| async move { Json(a.store.status()) }),
         )
-        .route("/bigmem2/offer", post(offer))
+        .route("/offer", post(offer))
         .with_state(app);
-    let http = tokio::net::TcpListener::bind(&http_addr).await?;
-    info!("http {http_addr} (/bigmem2/), nbd {nbd_addr}");
+    let http = tokio::net::TcpListener::bind(args.http).await?;
+    info!("http {}, nbd {}", args.http, args.nbd);
     axum::serve(http, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -91,7 +119,7 @@ struct Hello {
     offer: webrtc::peer_connection::RTCSessionDescription,
 }
 
-/// POST /bigmem2/offer {token, mib, label, offer} → answer. The donor joins once both channels are open.
+/// POST /offer {token, mib, label, offer} → answer. The donor joins once both channels are open.
 /// The same token again (same page, new peer connection) resumes a donor in grace with its memory.
 async fn offer(State(a): State<Arc<App>>, Json(h): Json<Hello>) -> Response {
     if !(16..=64).contains(&h.token.len()) || !SIZES_MIB.contains(&h.mib) {

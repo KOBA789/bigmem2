@@ -184,7 +184,7 @@ impl T {
     }
 }
 
-/// Page i of seed s: random, text, same-filled, or 1 KiB random + zeros (like scripts/check.py).
+/// Page i of seed s: random, text, same-filled, or 1 KiB random + zeros.
 fn page(s: u64, i: u64) -> Vec<u8> {
     let mut x = s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1;
     let mut rnd = || {

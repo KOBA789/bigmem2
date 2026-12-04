@@ -1,16 +1,12 @@
 //! WebRTC donor transport (webrtc-rs, same pinned stack as the parent demo).
 //!
-//! Signaling is one non-trickle offer/answer over HTTP (POST /bigmem2/offer). The page opens two
+//! Signaling is one non-trickle offer/answer over HTTP (POST /offer). The page opens two
 //! DataChannels: "rel" (reliable, unordered: writes and JSON control) and "lossy" (unordered,
-//! maxRetransmits 0: reads, retried by `store::Link`). Configuration (all optional):
-//!   BIGMEM2_ICE_SERVERS    JSON array of RTCIceServer ({"urls":[..],"username":..,"credential":..}),
-//!                          used by the page and the coordinator. Default: none (host candidates only).
-//!   BIGMEM2_RTC_UDP        comma-separated UDP bind addresses, "IP:PORT" or "IP:LO-HI" (a free port from the
-//!                          range per peer, for firewalls / port forwards). Default "0.0.0.0:0".
-//!   BIGMEM2_RTC_PUBLIC_IP  IP to advertise instead of the bound one (1:1 NAT, cloud VM, port forward).
+//! maxRetransmits 0: reads, retried by `store::Link`). Options are documented in main.rs (`--help`).
 
 use anyhow::Context;
 use log::info;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -26,14 +22,17 @@ pub struct Config {
     /// Same list as JSON, embedded in the page.
     pub ice_json: String,
     udp: Vec<String>,
-    public_ip: Option<String>,
+    public_ip: Option<IpAddr>,
     /// Serializes port picking from ranges.
     pick: std::sync::Mutex<()>,
 }
 
 impl Config {
-    pub fn from_env() -> anyhow::Result<Self> {
-        let ice_json = std::env::var("BIGMEM2_ICE_SERVERS").unwrap_or_else(|_| "[]".into());
+    pub fn new(
+        ice_json: String,
+        udp: Vec<String>,
+        public_ip: Option<IpAddr>,
+    ) -> anyhow::Result<Self> {
         #[derive(serde::Deserialize)]
         struct Ice {
             urls: Vec<String>,
@@ -42,7 +41,7 @@ impl Config {
             #[serde(default)]
             credential: String,
         }
-        let ice: Vec<Ice> = serde_json::from_str(&ice_json).context("BIGMEM2_ICE_SERVERS")?;
+        let ice: Vec<Ice> = serde_json::from_str(&ice_json).context("--ice-servers")?;
         let ice_servers = ice
             .into_iter()
             .map(|i| RTCIceServer {
@@ -51,18 +50,15 @@ impl Config {
                 credential: i.credential,
             })
             .collect();
-        let udp = std::env::var("BIGMEM2_RTC_UDP").unwrap_or_else(|_| "0.0.0.0:0".into());
-        let public_ip = std::env::var("BIGMEM2_RTC_PUBLIC_IP")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let udp = udp.split(',').map(|s| s.trim().to_string()).collect();
-        Ok(Config {
+        let cfg = Config {
             ice_servers,
             ice_json,
             udp,
             public_ip,
             pick: Default::default(),
-        })
+        };
+        cfg.bind_addrs().context("--rtc-udp")?;
+        Ok(cfg)
     }
 
     /// "IP:LO-HI" → the first port that binds right now (released again for webrtc-rs to bind).
@@ -130,7 +126,7 @@ pub async fn answer(
     let mut se = SettingEngineBuilder::new()
         .with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled);
     if let Some(ip) = &cfg.public_ip {
-        se = se.with_nat_1to1_ips(vec![ip.clone()], RTCIceCandidateType::Host);
+        se = se.with_nat_1to1_ips(vec![ip.to_string()], RTCIceCandidateType::Host);
     }
     let (gathered, mut gathered_rx) = mpsc::channel(1);
     let (channels, mut channels_rx) = mpsc::channel(4);

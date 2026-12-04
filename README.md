@@ -11,19 +11,18 @@ Browsers (**donors**) open a page and lend a `Uint8Array` (64–512 MiB). This R
 +------------+          |   (Rust)    |         ...          |     ...     |
                         +-------------+                      +-------------+
                                ^                                    |
-                               +------ HTTP (/bigmem2/, offer) -----+
+                               +---------- HTTP (/, /offer) --------+
 ```
 
 ## Quick start
 
-Build and start the coordinator:
+Start the coordinator (options: `cargo run --release -- --help`):
 
 ```sh
-cargo build --release
-BIGMEM2_HTTP=0.0.0.0:8793 target/release/bigmem2
+cargo run --release
 ```
 
-Open `http://<host>:8793/bigmem2/` in **at least 4 browser tabs** and click **Start**.
+Open `http://<host>:8793/` in **at least 4 browser tabs** and click **Start**.
 
 Attach it via NBD (e.g. as swap on Linux):
 
@@ -44,36 +43,15 @@ sudo swapoff /dev/nbd0 && sudo nbd-client -d /dev/nbd0
 - **Reads:** Sent to all live shards concurrently over an unreliable DataChannel (`lossy`, with app-level retries); the first 4 valid shards win.
 - **Disconnects:** Dropped donors stay in a grace period and resume if the same tab reconnects. Clicking **Stop** or closing the tab drops them immediately.
 
-## Configuration
-
-| Env var | Default | Description |
-|---|---|---|
-| `BIGMEM2_HTTP` | `127.0.0.1:8793` | HTTP listen address (donor UI, signaling, status API) |
-| `BIGMEM2_NBD` | `127.0.0.1:10810` | NBD listen address (keep on loopback) |
-| `BIGMEM2_DEVICE_MIB` | `1024` | Virtual device size in MiB (thin-provisioned) |
-| `BIGMEM2_GRACE_SECS` | `60` | Grace period (seconds) before dropping a disconnected donor |
-| `BIGMEM2_OP_TIMEOUT_MS` | `10000` | Per-operation timeout (ms) |
-| `BIGMEM2_RTC_UDP` | `0.0.0.0:0` | WebRTC UDP bind address (`IP:PORT` or `IP:LO-HI`, comma-separated) |
-| `BIGMEM2_RTC_PUBLIC_IP` | *(none)* | Public IP to advertise as host candidate (1:1 NAT / port forward) |
-| `BIGMEM2_ICE_SERVERS` | `[]` | JSON array of `RTCIceServer` (STUN/TURN), also passed to the donor page |
-| `RUST_LOG` | `info` | Log level |
-
-Donors need UDP reachability to the coordinator; set STUN/TURN in `BIGMEM2_ICE_SERVERS` when behind NAT.
-
 ## Interfaces
 
-- **HTTP** (`BIGMEM2_HTTP`)
-  - `GET /bigmem2/` — Donor page
-  - `POST /bigmem2/offer` — Non-trickle SDP exchange (`{token, mib, label, offer}` → answer; same `token` resumes a donor in grace)
-  - `GET /bigmem2/api/status` — Cluster status JSON
-- **WebRTC** — Each donor opens two unordered DataChannels: `rel` (reliable: writes + JSON control) and `lossy` (`maxRetransmits: 0`: reads). Binary frame (big-endian): `op u8 | status u8 | 0 u16 | id u32 | offset u32 | len u32 | payload` (`READ=1`, `WRITE=2`, reply `op|0x80`).
-- **NBD** (`BIGMEM2_NBD`) — Fixed newstyle, default export, simple replies, pipelined on one connection. Supports `READ`, `WRITE`, `FLUSH`, `TRIM`, `WRITE_ZEROES` on 4 KiB-aligned whole pages.
+- **HTTP** (default `0.0.0.0:8793`, no auth: trusted networks only) — `GET /` donor page, `POST /offer` WebRTC signaling, `GET /status` cluster status JSON.
+- **NBD** (default `127.0.0.1:10810`) — 4 KiB-aligned `READ`, `WRITE`, `FLUSH`, `TRIM`, `WRITE_ZEROES`.
+
+Donors need UDP reachability to the coordinator; behind NAT, see `--rtc-public-ip` and `--ice-servers`.
 
 ## Tests
 
 ```sh
-cargo test --release                                 # deterministic unit tests (< 1 s)
-cargo build --release && node scripts/smoke-test.mjs # headless Chrome + libnbd smoke test (~12 s)
+cargo test --release # deterministic unit tests (< 1 s)
 ```
-
-The smoke test needs `google-chrome`, Node 22+, `python3`, and Python `nbd` bindings (`libnbd`). It launches the coordinator and 5 tabs on dedicated ports (`28793` / `28810`), writes and verifies 4 MiB, drops a tab, and checks that missing shards repair onto a newly joined tab.
