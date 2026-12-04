@@ -1,0 +1,69 @@
+#!/bin/sh
+# PID 1 of the throwaway swap-test guest. The coordinator AND the NBD client run here (never on the host).
+# Donors are headless Chrome tabs on the host, reaching the guest coordinator through a loopback-only hostfwd.
+# Prints "EXP:" lines on ttyS0; the host driver reacts to "EXP: WANT ..." lines. Synthetic data only.
+# Cmdline: exp.donors=8 exp.dev=512 (MiB device) exp.memmax=64M exp.alloc=192 (MiB touched)
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; mount -t tmpfs tmpfs /tmp
+arg() { v=$(sed -n "s/.*exp\.$1=\([^ ]*\).*/\1/p" /proc/cmdline); echo "${v:-$2}"; }
+DONORS=$(arg donors 8); DEV=$(arg dev 512); MEMMAX=$(arg memmax 64M); ALLOC=$(arg alloc 192)
+NBD=/dev/nbd0; CG=/sys/fs/cgroup/exp; FAILS=0
+log() { echo "EXP: $*"; }
+check() { if [ "$1" = 0 ]; then log "PASS $2"; else log "FAIL $2"; FAILS=$((FAILS + 1)); fi; }
+st() { wget -qO- http://127.0.0.1:8793/bigmem2/api/status; }
+live() { st | grep -o '"state":"live"' | wc -l; }
+field() { st | sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p"; }
+swp() { grep -E '^(pswpin|pswpout) ' /proc/vmstat | tr '\n' ' '; }
+finish() { log "status $(st)"; log "RESULT $([ $FAILS = 0 ] && echo OK || echo "FAILED ($FAILS)")"; sync; poweroff -f; }
+
+log "boot $(uname -r), $(grep MemTotal /proc/meminfo)"
+ip link set lo up; ip link set eth0 up && ip addr add 10.0.2.15/24 dev eth0
+insmod /exp/nbd.ko nbds_max=1 max_part=0; check $? "insmod nbd.ko"
+BIGMEM2_NOAUTH=1 BIGMEM2_HTTP=0.0.0.0:8793 BIGMEM2_NBD=127.0.0.1:10810 BIGMEM2_DEVICE_MIB=$DEV \
+  BIGMEM2_GRACE_SECS=10 RUST_LOG=warn /exp/bigmem2 > /dev/ttyS0 2>&1 &
+until st > /dev/null 2>&1; do sleep 0.2; done
+log "WANT donors $DONORS"
+T0=$(date +%s); until [ "$(live)" -ge "$DONORS" ]; do sleep 0.5; [ $(( $(date +%s) - T0 )) -gt 120 ] && break; done
+[ "$(live)" -ge "$DONORS" ]; check $? "$DONORS donors connected to the in-guest coordinator"
+
+nbd-client -b 4096 -t 30 127.0.0.1 10810 $NBD; check $? "nbd-client to in-guest coordinator"
+log "nbd0 $(cat /sys/block/nbd0/size) sectors, max_sectors_kb $(cat /sys/block/nbd0/queue/max_sectors_kb)"
+dd if=/dev/urandom of=/tmp/r bs=1M count=4 2>/dev/null
+dd if=/tmp/r of=$NBD bs=1M seek=8 oflag=direct conv=fsync 2>/dev/null
+[ "$(dd if=$NBD bs=1M skip=8 count=4 iflag=direct 2>/dev/null | md5sum)" = "$(md5sum < /tmp/r)" ]; check $? "4 MiB random block write/read"
+
+mkswap -L bigmem2 $NBD > /dev/null; check $? "mkswap ${DEV} MiB"
+swapon -d $NBD 2>/dev/null || swapon $NBD; check $? "swapon (discard if supported)"
+mkdir -p /sys/fs/cgroup && mount -t cgroup2 none /sys/fs/cgroup
+echo +memory > /sys/fs/cgroup/cgroup.subtree_control
+mkdir $CG && echo $MEMMAX > $CG/memory.max   # only the workload is limited; the coordinator is outside
+
+log "run A: memory.max=$MEMMAX, touch $ALLOC MiB, verify twice"
+B=$(swp); T0=$(date +%s)
+sh -c "echo \$\$ > $CG/cgroup.procs; exec /exp/memtouch run $ALLOC 1 2"; RC=$?
+log "run A $(( $(date +%s) - T0 )) s; vmstat before: $B after: $(swp)"
+check $RC "run A memtouch verified all words"
+
+log "run B: fill $ALLOC MiB, lose a donor while it is swapped out, then verify (degraded swap-in)"
+sh -c "echo \$\$ > $CG/cgroup.procs; exec /exp/memtouch run $ALLOC 2 1 /tmp/go" > /tmp/b.out 2>&1 &
+BP=$!
+while ! grep -q HOLD /tmp/b.out; do sleep 0.2; kill -0 $BP 2>/dev/null || break; done
+cat /tmp/b.out
+log "swap in use: $(tail -1 /proc/swaps)"
+N=$(live); log "WANT drop 1"
+until [ "$(live)" -lt "$N" ]; do sleep 0.2; done
+log "donors live now $(live); degraded $(field degraded)"
+B=$(swp); T0=$(date +%s)
+touch /tmp/go; wait $BP; RC=$?
+tail -n +3 /tmp/b.out
+log "run B verify $(( $(date +%s) - T0 )) s; vmstat before: $B after: $(swp)"
+check $RC "run B verified all words with one donor missing"
+
+T0=$(date +%s)
+until [ "$(field degraded)" = 0 ] && [ "$(field repair_backlog)" = 0 ]; do sleep 1; [ $(( $(date +%s) - T0 )) -gt 300 ] && break; done
+log "repair after drop: degraded $(field degraded), repaired $(field repaired), $(( $(date +%s) - T0 )) s after verify"
+[ "$(field degraded)" = 0 ]; check $? "repaired after grace"
+
+swapoff $NBD; check $? "swapoff"
+nbd-client -d $NBD; check $? "nbd-client -d"
+finish

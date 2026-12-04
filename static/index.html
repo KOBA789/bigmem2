@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BIG MEMORY 2 donor</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 40rem; margin: 0 auto; padding: 1rem; }
+  h1 { font-size: 1.3rem; margin: 0 0 .3rem; }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: .6rem 0; }
+  button, select { font-size: 1.1rem; padding: .5rem 1rem; }
+  .bar { height: .7rem; background: #8884; border-radius: .35rem; overflow: hidden; }
+  .bar > div { height: 100%; background: #2a7; width: 0; transition: width .3s; }
+  .grid { display: grid; grid-template-columns: auto 1fr; gap: .15rem .8rem; font-variant-numeric: tabular-nums; }
+  .grid dt { opacity: .7; }
+  .grid dd { margin: 0; }
+  .donor { padding: .4rem .5rem; border: 1px solid #8884; border-radius: .4rem; margin: .3rem 0; font-size: .9rem; }
+  .donor.me { border-color: #2a7; border-width: 2px; }
+  .donor.grace { opacity: .6; border-style: dashed; }
+  #state { font-weight: bold; }
+  small { opacity: .7; }
+</style>
+</head>
+<body>
+<h1>BIG MEMORY 2 — メモリ提供</h1>
+<small>このタブのメモリ（TypedArray）を、ブラウザ群で分散したブロックデバイスに貸し出します。データは消えても構わない実験用のものだけです。タブを閉じる・Stop で返却されます。</small>
+
+<div class="row">
+  <select id="mib"><option>64</option><option selected>128</option><option>256</option><option>512</option></select> MiB
+  <button id="start">Start</button><button id="stop" disabled>Stop</button>
+</div>
+<div class="row"><span id="state">停止中</span> <small id="detail"></small></div>
+
+<h2 style="font-size:1rem">このブラウザ</h2>
+<div class="bar"><div id="mybar"></div></div>
+<dl class="grid">
+  <dt>使用 / 提供</dt><dd id="myused">-</dd>
+  <dt>受信した操作</dt><dd id="myops">-</dd>
+</dl>
+
+<h2 style="font-size:1rem">クラスター全体</h2>
+<div class="bar"><div id="allbar"></div></div>
+<dl class="grid" id="cluster"></dl>
+<div id="donors"></div>
+
+<script>
+"use strict";
+// Frame: op u8 | status u8 | 0 u16 | id u32 | offset u32 | len u32 | payload (big-endian, 16-byte header)
+const READ = 1, WRITE = 2, EINVAL = 22;
+const $ = id => document.getElementById(id);
+const fmt = b => b >= 1 << 30 ? (b / 2 ** 30).toFixed(2) + " GiB" : b >= 1 << 20 ? (b / 2 ** 20).toFixed(1) + " MiB" : (b / 1024).toFixed(0) + " KiB";
+// a fresh random token per page load: a reconnect (same page) resumes; a reload is a new donor
+const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+let mem = null, ws = null, running = false, myId = 0, retry = 0, wake = null;
+const ops = { r: 0, w: 0, rb: 0, wb: 0 };
+
+function label() {
+  const ua = navigator.userAgent;
+  const os = /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "?";
+  const br = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "?";
+  return (/Headless/.test(ua) ? "headless " : "") + br + " / " + os;
+}
+
+function onFrame(buf) {
+  const h = new DataView(buf);
+  const op = h.getUint8(0), id = h.getUint32(4), off = h.getUint32(8), len = h.getUint32(12);
+  const ok = off + len <= mem.length;
+  let out;
+  if (op === READ && ok) {
+    out = new Uint8Array(16 + len);
+    out.set(mem.subarray(off, off + len), 16);
+    ops.r++; ops.rb += len;
+  } else {
+    if (op === WRITE && ok && buf.byteLength === 16 + len) {
+      mem.set(new Uint8Array(buf, 16, len), off);
+      ops.w++; ops.wb += len;
+    }
+    out = new Uint8Array(16);
+  }
+  const o = new DataView(out.buffer);
+  const good = ok && (op === READ || (op === WRITE && buf.byteLength === 16 + len));
+  o.setUint8(0, op | 0x80); o.setUint8(1, good ? 0 : EINVAL); o.setUint32(4, id); o.setUint32(8, off); o.setUint32(12, len);
+  ws.send(out);
+}
+
+function connect() {
+  const s = ws = new WebSocket(new URL("ws", location.href).href.replace(/^http/, "ws"));
+  s.binaryType = "arraybuffer";
+  setState("接続中…");
+  s.onopen = () => s.send(JSON.stringify({ type: "hello", token, mib: mem.length >> 20, label: label() }));
+  s.onmessage = e => {
+    if (typeof e.data !== "string") return onFrame(e.data);
+    const m = JSON.parse(e.data);
+    if (m.type === "welcome") { myId = m.id; retry = 0; setState("提供中", `donor #${m.id}${m.resumed ? "（再接続：データ保持）" : ""}`); }
+    else if (m.type === "status") render(m.status);
+    else if (m.type === "error") setState("エラー", m.error);
+  };
+  s.onclose = () => {
+    if (ws !== s || !running) return;
+    retry = Math.min(retry + 1, 5);
+    setState("切断 — 再接続待ち", `${retry} 秒後（猶予時間内ならデータは保持されたまま）`);
+    setTimeout(() => running && ws === s && connect(), retry * 1000);
+  };
+}
+
+async function start() {
+  const mib = +$("mib").value;
+  try { mem = new Uint8Array(mib << 20); } catch (e) { setState("確保失敗", `${mib} MiB を確保できません: ${e}`); return; }
+  running = true;
+  $("start").disabled = $("mib").disabled = true; $("stop").disabled = false;
+  try { wake = await navigator.wakeLock?.request("screen"); } catch {}
+  connect();
+}
+
+function stop() {
+  running = false;
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "bye" }));
+  ws?.close(); ws = null; mem = null; myId = 0;
+  wake?.release?.(); wake = null;
+  $("start").disabled = $("mib").disabled = false; $("stop").disabled = true;
+  setState("停止中", "メモリを返却しました");
+}
+
+function setState(s, d = "") { $("state").textContent = s; $("detail").textContent = d; }
+
+function render(st) {
+  const me = st.donors.find(d => d.id === myId);
+  if (me) {
+    $("myused").textContent = `${fmt(me.used)} / ${fmt(me.cap)}`;
+    $("mybar").style.width = (100 * me.used / me.cap) + "%";
+  }
+  $("myops").textContent = `読み ${ops.r}（${fmt(ops.rb)}） / 書き ${ops.w}（${fmt(ops.wb)}）`;
+  const cap = st.donors.reduce((a, d) => a + d.cap, 0), used = st.donors.reduce((a, d) => a + d.used, 0);
+  $("allbar").style.width = cap ? (100 * used / cap) + "%" : "0";
+  const live = st.donors.filter(d => d.state === "live").length;
+  const rows = [
+    ["ドナー", `${live} 接続中 / ${st.donors.length - live} 猶予中`],
+    ["提供メモリ", `${fmt(used)} 使用 / ${fmt(cap)}`],
+    ["デバイス", `${fmt(st.logical_bytes)} 書き込み済み / ${fmt(st.device_size)}`],
+    ["保存量", `${fmt(st.stored_bytes)}（論理比 ${st.logical_bytes ? (st.stored_bytes / st.logical_bytes).toFixed(2) : "-"}×, 冗長化込み）`],
+    ["ページ", `符号化 ${st.pages_coded} / 同値埋め ${st.pages_filled}`],
+    ["符号化形 (k+m)", Object.entries(st.shapes).map(([k, v]) => `${k}: ${v}`).join(", ") || "-"],
+    ["健全性", `劣化 ${st.degraded} / 待機 ${st.waiting_pages} / 読めない ${st.unreadable}`],
+    ["修復", `待ち ${st.repair_backlog} / 完了 ${st.repaired}`],
+    ["NBD 要求", `読み ${st.reads} / 書き ${st.writes}（エラー ${st.read_err}/${st.write_err}）`],
+  ];
+  $("cluster").replaceChildren(...rows.flatMap(([k, v]) => [Object.assign(document.createElement("dt"), { textContent: k }), Object.assign(document.createElement("dd"), { textContent: v })]));
+  $("donors").replaceChildren(...st.donors.map(d => {
+    const e = document.createElement("div");
+    e.className = "donor" + (d.id === myId ? " me" : "") + (d.state === "grace" ? " grace" : "");
+    e.textContent = `#${d.id} ${d.label}${d.id === myId ? "（このブラウザ）" : ""} — ${fmt(d.used)} / ${fmt(d.cap)}` +
+      (d.state === "grace" ? `（切断中、あと ${d.grace_left} 秒で破棄）` : "");
+    return e;
+  }));
+}
+
+$("start").onclick = start;
+$("stop").onclick = stop;
+addEventListener("pagehide", () => running && ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "bye" })));
+</script>
+</body>
+</html>

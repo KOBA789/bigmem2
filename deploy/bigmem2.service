@@ -1,0 +1,23 @@
+# BIG MEMORY 2 coordinator. HTTP 127.0.0.1:8793 (/bigmem2/ via nginx behind Cloudflare Access, JWT verified here),
+# NBD 127.0.0.1:10810 (loopback only, never exposed). Settings (0600): ~/.config/bigmem2/bigmem2.env
+#   ACCESS_ISSUER, ACCESS_AUD, ALLOWED_ORIGINS. Missing -> refuses to start.
+# install: cp deploy/bigmem2.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now bigmem2
+[Unit]
+Description=BIG MEMORY 2 coordinator (browser memory block device; HTTP 127.0.0.1:8793, NBD 127.0.0.1:10810)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/bigmem2/bigmem2.env
+Environment=RUST_LOG=info
+Environment=BIGMEM2_HTTP=127.0.0.1:8793
+Environment=BIGMEM2_NBD=127.0.0.1:10810
+UnsetEnvironment=BIGMEM2_NOAUTH
+ExecStart=%h/src/webrtc-nbd-demo/bigmem2/target/release/bigmem2
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target

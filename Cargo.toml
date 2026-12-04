@@ -1,0 +1,29 @@
+[package]
+name = "bigmem2"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util", "signal"] }
+axum = { version = "0.8", features = ["ws"] }
+futures = "0.3"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+reed-solomon-erasure = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+anyhow = "1"
+# same pinned WebRTC stack as the parent webrtc-nbd-demo
+webrtc = "=0.21.2"
+rtc = "=0.21.2"
+async-trait = "0.1"
+bytes = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+debug = 1
