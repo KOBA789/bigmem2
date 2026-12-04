@@ -24,7 +24,7 @@
 </head>
 <body>
 <h1>BIG MEMORY 2 — メモリ提供</h1>
-<small>このタブのメモリ（TypedArray）を、ブラウザ群で分散したブロックデバイスに貸し出します。データは消えても構わない実験用のものだけです。タブを閉じる・Stop で返却されます。</small>
+<small>このタブのメモリ（TypedArray）を、複数のブラウザに分散されたブロックデバイスへ貸し出します。保存されるのは消えても問題ない実験用データのみです。タブを閉じるか Stop を押すと返却されます。</small>
 
 <div class="row">
   <select id="mib"><option>64</option><option selected>128</option><option>256</option><option>512</option></select> MiB
@@ -35,8 +35,8 @@
 <h2 style="font-size:1rem">このブラウザ</h2>
 <div class="bar"><div id="mybar"></div></div>
 <dl class="grid">
-  <dt>使用 / 提供</dt><dd id="myused">-</dd>
-  <dt>受信した操作</dt><dd id="myops">-</dd>
+  <dt>使用量 / 提供量</dt><dd id="myused">-</dd>
+  <dt>処理した操作</dt><dd id="myops">-</dd>
   <dt>WebRTC 経路</dt><dd id="mypath">-</dd>
 </dl>
 
@@ -80,7 +80,7 @@ function onFrame(dc, buf) {
 
 function onText(t) {
   const m = JSON.parse(t);
-  if (m.type === "welcome") { myId = m.id; retry = 0; setState("提供中", `donor #${m.id}${m.resumed ? "（再接続：データ保持）" : ""}`); }
+  if (m.type === "welcome") { myId = m.id; retry = 0; setState("提供中", `ドナー #${m.id}${m.resumed ? "（再接続：データ保持）" : ""}`); }
   else if (m.type === "status") render(m.status);
 }
 
@@ -119,7 +119,7 @@ function lost(pc) {
   pc.close(); peer = null; path = "";
   if (!running) return;
   retry = Math.min(retry + 1, 5);
-  setState("切断 — 再接続待ち", `${retry} 秒後（猶予時間内ならデータは保持されたまま）`);
+  setState("切断 — 再接続待ち", `${retry} 秒後に再試行（猶予時間内であればデータは保持されます）`);
   setTimeout(() => running && !peer && connect(), retry * 1000);
 }
 
@@ -136,7 +136,7 @@ async function reportPath(pc, rel) {
 
 async function start() {
   const mib = +$("mib").value;
-  try { mem = new Uint8Array(mib << 20); } catch (e) { setState("確保失敗", `${mib} MiB を確保できません: ${e}`); return; }
+  try { mem = new Uint8Array(mib << 20); } catch (e) { setState("メモリ確保失敗", `${mib} MiB の確保に失敗しました: ${e}`); return; }
   running = true;
   $("start").disabled = $("mib").disabled = true; $("stop").disabled = false;
   try { wake = await navigator.wakeLock?.request("screen"); } catch {}
@@ -166,21 +166,21 @@ function render(st) {
     $("myused").textContent = `${fmt(me.used)} / ${fmt(me.cap)}`;
     $("mybar").style.width = (100 * me.used / me.cap) + "%";
   }
-  $("myops").textContent = `読み ${ops.r}（${fmt(ops.rb)}） / 書き ${ops.w}（${fmt(ops.wb)}）`;
+  $("myops").textContent = `読み込み ${ops.r} 回（${fmt(ops.rb)}） / 書き込み ${ops.w} 回（${fmt(ops.wb)}）`;
   $("mypath").textContent = path || "-";
   const cap = st.donors.reduce((a, d) => a + d.cap, 0), used = st.donors.reduce((a, d) => a + d.used, 0);
   $("allbar").style.width = cap ? (100 * used / cap) + "%" : "0";
   const live = st.donors.filter(d => d.state === "live").length;
   const rows = [
-    ["ドナー", `${live} 接続中 / ${st.donors.length - live} 猶予中`],
-    ["提供メモリ", `${fmt(used)} 使用 / ${fmt(cap)}`],
-    ["デバイス", `${fmt(st.logical_bytes)} 書き込み済み / ${fmt(st.device_size)}`],
-    ["保存量", `${fmt(st.stored_bytes)}（論理比 ${st.logical_bytes ? (st.stored_bytes / st.logical_bytes).toFixed(2) : "-"}×, 冗長化込み）`],
-    ["ページ", `符号化 ${st.pages_coded} / 同値埋め ${st.pages_filled}`],
-    ["生きたシャード数 (4+4)", Object.entries(st.live_shards).map(([n, v]) => `${n}: ${v}`).join(", ") || "-"],
-    ["修復", `待ち ${st.repair_backlog} / 済み ${st.repaired_shards} / 書き込み中 ${st.pages_pending}`],
-    ["NBD 要求", `読み ${st.reads} / 書き ${st.writes}（エラー ${st.read_err}/${st.write_err}）`],
-    ["読みの再送", `${st.read_retries}（lossy チャネル）`],
+    ["ドナー", `接続中 ${live} / 猶予中 ${st.donors.length - live}`],
+    ["提供メモリ", `使用 ${fmt(used)} / 合計 ${fmt(cap)}`],
+    ["デバイス", `書き込み済み ${fmt(st.logical_bytes)} / ${fmt(st.device_size)}`],
+    ["実保存量", `${fmt(st.stored_bytes)}（論理サイズ比 ${st.logical_bytes ? (st.stored_bytes / st.logical_bytes).toFixed(2) : "-"} 倍、冗長化込み）`],
+    ["ページ", `符号化 ${st.pages_coded} / 同一値 ${st.pages_filled}`],
+    ["有効シャード数 (4+4)", Object.entries(st.live_shards).map(([n, v]) => `${n}: ${v}`).join(", ") || "-"],
+    ["修復", `待機中 ${st.repair_backlog} / 修復済み ${st.repaired_shards} / 書き込み中 ${st.pages_pending}`],
+    ["NBD リクエスト", `読み込み ${st.reads} / 書き込み ${st.writes}（エラー ${st.read_err} / ${st.write_err}）`],
+    ["読み込み再送", `${st.read_retries} 回（lossy チャネル）`],
   ];
   $("cluster").replaceChildren(...rows.flatMap(([k, v]) => [Object.assign(document.createElement("dt"), { textContent: k }), Object.assign(document.createElement("dd"), { textContent: v })]));
   $("donors").replaceChildren(...st.donors.map(d => {
