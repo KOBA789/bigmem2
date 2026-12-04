@@ -53,7 +53,6 @@ sudo swapoff /dev/nbd0 && sudo nbd-client -d /dev/nbd0
 - **Control server** (default `0.0.0.0:8793`, no auth: trusted networks only) — `POST /offer`, `GET /status` for donor pages (CORS open), WebSocket `/storage` for the storage server.
 - **NBD** (default `127.0.0.1:10810`) — 4 KiB-aligned `READ`, `WRITE`, `FLUSH`, `TRIM`, `WRITE_ZEROES`.
 
-Donors need UDP reachability to the storage server; behind NAT, see its `--rtc-public-ip` and `--ice-servers`. Message formats: [PROTOCOL.md](PROTOCOL.md).
 
 ## Tests
 
