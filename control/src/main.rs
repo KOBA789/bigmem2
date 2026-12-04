@@ -1,6 +1,6 @@
 //! BIG MEMORY 2 control server: relays donor WebRTC offers to the storage server and serves its latest
-//! status snapshot. The storage server dials in (WebSocket /storage; a new connection replaces the old
-//! one); donors use POST /offer and GET /status. Never touches shard data. No authentication: trusted
+//! status snapshot. The storage server dials in (WebSocket /api/storage; a new connection replaces the old
+//! one); donors use POST /api/offer and GET /api/status. Never touches shard data. No authentication: trusted
 //! networks only. Contracts: PROTOCOL.md.
 
 use axum::extract::State;
@@ -61,9 +61,9 @@ async fn main() -> anyhow::Result<()> {
         next: AtomicU64::new(1),
     });
     let router = Router::new()
-        .route("/storage", get(storage))
-        .route("/offer", post(offer))
-        .route("/status", get(status))
+        .route("/api/storage", get(storage))
+        .route("/api/offer", post(offer))
+        .route("/api/status", get(status))
         .with_state(ctl);
     let http = tokio::net::TcpListener::bind(listen).await?;
     info!("http {listen}");

@@ -4,10 +4,10 @@ Contracts between the three components. All JSON is UTF-8 text. Configuration li
 
 ## Donor page → control server (HTTP)
 
-Same origin: the page is served at `/` and requests `/offer` and `/status` by root path, so the deployment routes them to the control server (e.g. via a reverse proxy). No authentication.
+Same origin: the page is served at `/` and requests `/api/offer` and `/api/status` by root path, so the deployment routes them to the control server (e.g. via a reverse proxy). No authentication.
 
-- `POST /offer` — body: the page's non-trickle `RTCSessionDescription` (`{"type":"offer","sdp":"..."}`). Response `200`: the storage server's answer, same shape. Errors (plain text): `503` no storage server connected or too many offers pending, `502` storage rejected the offer or disconnected, `504` no answer within `--offer-timeout-secs`.
-- `GET /status` — the latest snapshot the storage server pushed; the control server never asks for it.
+- `POST /api/offer` — body: the page's non-trickle `RTCSessionDescription` (`{"type":"offer","sdp":"..."}`). Response `200`: the storage server's answer, same shape. Errors (plain text): `503` no storage server connected or too many offers pending, `502` storage rejected the offer or disconnected, `504` no answer within `--offer-timeout-secs`.
+- `GET /api/status` — the latest snapshot the storage server pushed; the control server never asks for it.
 
   ```json
   {"connected": true, "received_at": 1796404393686, "age_ms": 505, "stale": false, "status": {...}}
@@ -17,7 +17,7 @@ Same origin: the page is served at `/` and requests `/offer` and `/status` by ro
 
 ## Storage server → control server (WebSocket)
 
-The storage server dials `--control-url` (e.g. `ws://host:8793/storage`) and redials every 2 s while down. The control server keeps one connection; a new one replaces the old. Pending offers fail when the connection drops. One JSON object per text message:
+The storage server dials `--control-url` (e.g. `ws://host:8793/api/storage`) and redials every 2 s while down. The control server keeps one connection; a new one replaces the old. Pending offers fail when the connection drops. One JSON object per text message:
 
 | Direction | Message |
 |---|---|

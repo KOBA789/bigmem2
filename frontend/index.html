@@ -71,10 +71,10 @@ function stop() {
   setState("停止中", "メモリを返却しました");
 }
 
-// Status comes from the control server's latest snapshot (GET /status), polled once per second.
+// Status comes from the control server's latest snapshot (GET /api/status), polled once per second.
 async function poll() {
   let s;
-  try { s = await (await fetch("/status")).json(); } catch (e) { s = { error: String(e) }; }
+  try { s = await (await fetch("/api/status")).json(); } catch (e) { s = { error: String(e) }; }
   render(s);
   setTimeout(poll, 1000);
 }

@@ -29,7 +29,7 @@ struct Args {
     #[arg(
         long,
         env = "BIGMEM2_CONTROL_URL",
-        default_value = "ws://127.0.0.1:8793/storage"
+        default_value = "ws://127.0.0.1:8793/api/storage"
     )]
     control_url: String,
     /// NBD listen address (keep on loopback)

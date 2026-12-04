@@ -10,7 +10,7 @@ Browsers (**donors**) open a static page and lend a `Uint8Array` (64–512 MiB).
 | (swap etc) |        |  (storage)  |                      |             |                +-----------+
 +------------+        +-------------+                      +-------------+
                              | WebSocket                          | HTTP
-                             | (offers, status)                   | (/offer, /status)
+                             | (offers, status)                   | (/api/offer, /api/status)
                              |      +-----------------+           |
                              +----->| bigmem2-control |<----------+
                                     +-----------------+
@@ -22,10 +22,10 @@ Start the servers (options: `cargo run --release -p <bin> -- --help`):
 
 ```sh
 cargo run --release -p bigmem2-control    # control server, 0.0.0.0:8793
-cargo run --release -p bigmem2            # storage server, dials ws://127.0.0.1:8793/storage
+cargo run --release -p bigmem2            # storage server, dials ws://127.0.0.1:8793/api/storage
 ```
 
-The donor page and the control server must share one origin: route `/offer`, `/status` and `/storage` (WebSocket) to the control server and everything else to the static files in `frontend/`, e.g. with a reverse proxy. Open that origin in **at least 4 browser tabs** and click **Start**. STUN/TURN for the browser side: `ICE_SERVERS` in `frontend/index.html`.
+The donor page and the control server must share one origin: route `/api/` to the control server and everything else to the static files in `frontend/`, e.g. with a reverse proxy. Open that origin in **at least 4 browser tabs** and click **Start**. STUN/TURN for the browser side: `ICE_SERVERS` in `frontend/index.html`.
 
 Attach it via NBD (e.g. as swap on Linux):
 
@@ -49,7 +49,7 @@ sudo swapoff /dev/nbd0 && sudo nbd-client -d /dev/nbd0
 
 ## Interfaces
 
-- **Control server** (default `0.0.0.0:8793`, no auth: trusted networks only) — `POST /offer`, `GET /status` for donor pages, WebSocket `/storage` for the storage server.
+- **Control server** (default `0.0.0.0:8793`, no auth: trusted networks only) — `POST /api/offer`, `GET /api/status` for donor pages, WebSocket `/api/storage` for the storage server.
 - **NBD** (default `127.0.0.1:10810`) — 4 KiB-aligned `READ`, `WRITE`, `FLUSH`, `TRIM`, `WRITE_ZEROES`.
 
 

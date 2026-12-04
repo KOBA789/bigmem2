@@ -53,7 +53,7 @@ export class Donor {
     try {
       await pc.setLocalDescription(await pc.createOffer());
       await gathered(pc);
-      const r = await fetch("/offer", { method: "POST", headers: { "content-type": "application/json" },
+      const r = await fetch("/api/offer", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify(pc.localDescription) });
       if (!r.ok) throw new Error(`offer: HTTP ${r.status} ${await r.text()}`);
       await pc.setRemoteDescription(await r.json());
