@@ -28,6 +28,9 @@ const CLASS: u32 = 256; // slot size granularity
 const FENCE: usize = 8;
 const OP_READ: u8 = 1;
 const OP_WRITE: u8 = 2;
+/// Lossy reads ask at most this many bytes per message, so every reply fits one SCTP packet: a lost
+/// packet then costs one small retry (multi-packet unreliable messages failed persistently under loss).
+const READ_CHUNK: usize = 1024;
 
 pub struct Config {
     pub device_size: u64,
@@ -589,8 +592,13 @@ impl Store {
         }
         let sl = codec::shard_len(clen, k);
         let t = self.cfg.op_timeout;
+        let no_cancel: &Cancel = &vec![];
         let ask = |(i, s, l): (usize, Slot, Arc<Link>)| async move {
-            (i, l.call(class, OP_READ, s.off, &[], (FENCE + sl) as u32, &vec![], t).await)
+            let n = FENCE + sl;
+            let parts = futures::future::join_all((0..n).step_by(READ_CHUNK).map(|o| {
+                l.call(class, OP_READ, s.off + o as u32, &[], READ_CHUNK.min(n - o) as u32, no_cancel, t)
+            }));
+            (i, parts.await.into_iter().collect::<Option<Vec<_>>>().map(|p| p.concat()))
         };
         let mut queue = cands.into_iter();
         let mut running: FuturesUnordered<_> = queue.by_ref().take(k + 1).map(ask).collect();
