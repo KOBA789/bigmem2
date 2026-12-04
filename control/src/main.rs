@@ -5,7 +5,7 @@
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{Method, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
-use tower_http::cors::{Any, CorsLayer};
 
 /// BIG MEMORY 2 control server: offer relay and status for donor pages.
 #[derive(clap::Parser)]
@@ -61,15 +60,10 @@ async fn main() -> anyhow::Result<()> {
         status: Mutex::new(None),
         next: AtomicU64::new(1),
     });
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::CONTENT_TYPE]);
     let router = Router::new()
         .route("/storage", get(storage))
         .route("/offer", post(offer))
         .route("/status", get(status))
-        .layer(cors)
         .with_state(ctl);
     let http = tokio::net::TcpListener::bind(listen).await?;
     info!("http {listen}");

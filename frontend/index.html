@@ -46,13 +46,15 @@
 <div id="donors"></div>
 
 <script type="module">
-import { CONTROL_URL, ICE_SERVERS } from "./config.js";
 import { Donor } from "./donor.js";
+
+// RTCIceServer list for the browser side, e.g. [{ urls: ["stun:stun.example.org:3478"] }].
+const ICE_SERVERS = [];
 
 const $ = id => document.getElementById(id);
 const fmt = b => b >= 1 << 30 ? (b / 2 ** 30).toFixed(2) + " GiB" : b >= 1 << 20 ? (b / 2 ** 20).toFixed(1) + " MiB" : (b / 1024).toFixed(0) + " KiB";
 const setState = (s, d = "") => { $("state").textContent = s; $("detail").textContent = d; };
-const donor = new Donor({ controlUrl: CONTROL_URL, iceServers: ICE_SERVERS, onState: setState });
+const donor = new Donor({ iceServers: ICE_SERVERS, onState: setState });
 let wake = null;
 
 async function start() {
@@ -72,7 +74,7 @@ function stop() {
 // Status comes from the control server's latest snapshot (GET /status), polled once per second.
 async function poll() {
   let s;
-  try { s = await (await fetch(`${CONTROL_URL}/status`)).json(); } catch (e) { s = { error: String(e) }; }
+  try { s = await (await fetch("/status")).json(); } catch (e) { s = { error: String(e) }; }
   render(s);
   setTimeout(poll, 1000);
 }

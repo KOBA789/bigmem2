@@ -1,10 +1,10 @@
 # BIG MEMORY 2 protocols
 
-Contracts between the three components. All JSON is UTF-8 text. Configuration lives in each binary's `--help` and in `frontend/config.js`.
+Contracts between the three components. All JSON is UTF-8 text. Configuration lives in each binary's `--help` and in `ICE_SERVERS` of `frontend/index.html`.
 
 ## Donor page → control server (HTTP)
 
-CORS is open (`*`, `GET`/`POST`, `content-type`). No authentication.
+Same origin: the page is served at `/` and requests `/offer` and `/status` by root path, so the deployment routes them to the control server (e.g. via a reverse proxy). No authentication.
 
 - `POST /offer` — body: the page's non-trickle `RTCSessionDescription` (`{"type":"offer","sdp":"..."}`). Response `200`: the storage server's answer, same shape. Errors (plain text): `503` no storage server connected or too many offers pending, `502` storage rejected the offer or disconnected, `504` no answer within `--offer-timeout-secs`.
 - `GET /status` — the latest snapshot the storage server pushed; the control server never asks for it.

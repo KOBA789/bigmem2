@@ -14,8 +14,8 @@ export class Donor {
   #token = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 
   // onState(state, detail) reports progress for display.
-  constructor({ controlUrl, iceServers, onState }) {
-    Object.assign(this, { controlUrl, iceServers, onState });
+  constructor({ iceServers, onState }) {
+    Object.assign(this, { iceServers, onState });
   }
 
   get running() { return this.#mem !== null; }
@@ -53,7 +53,7 @@ export class Donor {
     try {
       await pc.setLocalDescription(await pc.createOffer());
       await gathered(pc);
-      const r = await fetch(`${this.controlUrl}/offer`, { method: "POST", headers: { "content-type": "application/json" },
+      const r = await fetch("/offer", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify(pc.localDescription) });
       if (!r.ok) throw new Error(`offer: HTTP ${r.status} ${await r.text()}`);
       await pc.setRemoteDescription(await r.json());
