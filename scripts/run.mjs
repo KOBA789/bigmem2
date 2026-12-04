@@ -21,7 +21,7 @@ if (LOSS !== "0" && !process.env.IN_NETNS) {
   catch { process.exitCode = 1; }
   process.exit();
 }
-const BIN = join(HERE, "../target/release/bigmem2");
+const BIN = process.env.BIN ?? join(HERE, "../target/release/bigmem2");
 const HTTP = "127.0.0.1:28793", NBDURI = "nbd://127.0.0.1:28810";
 const URL = `http://${HTTP}/bigmem2/`;
 const DONORS = +(process.env.DONORS ?? 8), MIB = process.env.MIB ?? "64";

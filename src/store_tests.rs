@@ -398,3 +398,27 @@ async fn racing_writes_newest_generation_wins() {
     settle().await;
     t.check_alloc();
 }
+
+#[tokio::test(start_paused = true)]
+async fn stalled_donors_do_not_hold_up_repair_or_flood_retries() {
+    let mut t = T::new(8);
+    write_pages(&t, 13, 0..64).await;
+    settle().await;
+    // reads first set a short RTT estimate; then a donor stops answering reads entirely
+    verify(&t, 13, 0..64).await;
+    let l = t.peers[1].link.clone();
+    t.peers[1].fake.drop_reads.store(usize::MAX, Relaxed);
+    let before = l.retries.load(Relaxed);
+    assert_eq!(l.call(Class::Read, OP_READ, 0, &[], 8, &vec![], Duration::from_secs(2)).await, None);
+    assert!(l.retries.load(Relaxed) - before <= 6, "retries back off exponentially");
+    // 4 donors stall and 1 is lost: no page is readable, every repair hits the read timeout,
+    // yet a round ends in about 2 s + one timeout, so grace expiry and re-planning keep running
+    for i in 1..5 {
+        t.peers[i].fake.run.send_replace(false);
+    }
+    t.disconnect(0);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let t0 = Instant::now();
+    t.store.repair_round().await;
+    assert!(t0.elapsed() < Duration::from_secs(5), "round took {:?}", t0.elapsed());
+}

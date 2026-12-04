@@ -168,8 +168,9 @@ impl Link {
                 if attempt > 0 {
                     self.retries.fetch_add(1, Relaxed);
                 }
+                // doubling per attempt: on a stalled association, every retry is one more chunk in flight
                 let after = match chan {
-                    Chan::Lossy => Duration::from_micros(4 * self.srtt_us.load(Relaxed)).clamp(self.retry.min, self.retry.max),
+                    Chan::Lossy => (Duration::from_micros(4 * self.srtt_us.load(Relaxed)).max(self.retry.min) * (1 << attempt.min(10))).min(self.retry.max),
                     Chan::Rel => t,
                 };
                 let id = self.next.fetch_add(1, Relaxed);
@@ -692,7 +693,8 @@ impl Store {
         }
     }
 
-    /// One plan + repair pass: at most 2 s worth of repair_pages_per_sec, paced, 8 pages at a time.
+    /// One plan + repair pass: pages start paced at repair_pages_per_sec, 8 at a time, for at most 2 s
+    /// (so grace expiry and re-planning are not held up by slow repairs).
     async fn repair_round(self: &Arc<Self>) {
         let plan = self.plan();
         self.repair_backlog.store(plan.len() as u64, Relaxed);
@@ -702,6 +704,9 @@ impl Store {
         futures::stream::iter(plan.into_iter().take(budget).enumerate())
             .for_each_concurrent(8, |(i, (prio, pno, gn, fix))| async move {
                 tokio::time::sleep_until(started + gap * i as u32).await;
+                if started.elapsed() > Duration::from_secs(2) {
+                    return;
+                }
                 let r = match fix {
                     Fix::Shards(idx) => self.repair_shards(pno, gn, &idx).await,
                     Fix::Reencode => self.reencode(pno, gn).await,
