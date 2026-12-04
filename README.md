@@ -1,75 +1,79 @@
 # BIG MEMORY 2
 
-ブラウザのタブが貸し出すメモリ（TypedArray）を集めて、1 つの NBD ブロックデバイスにする使い捨てデモ。
-データは消えてよい実験用のものだけを扱う（暗号化・チェックサム・認証なし。耐久性も前進も保証しない。失敗は EIO）。
+ブラウザ群のメモリを WebRTC で束ねた NBD サーバー。主な用途は swap。
+ブラウザ（ドナー）は配信されるページを開いて Start を押すと、選んだ大きさ（64/128/256/512 MiB）の Uint8Array を貸し出す。
+コーディネーター（この Rust バイナリ）はその上に 4 KiB ページのブロックデバイスを作り、NBD で提供する。
 
-```
-ブラウザ（ドナー, Uint8Array 64/128/256/512 MiB）
-   │ HTTP POST /bigmem2/offer（シグナリング 1 往復, non-trickle）
-   ⇅ WebRTC DataChannel × 2（UDP, ICE/DTLS/SCTP）
-   │   rel   : 信頼性あり・順序なし … 書き込み、JSON 制御（welcome / status / bye）
-   │   lossy : 順序なし・maxRetransmits 0 … 読み込み（アプリ側で再送）
-bigmem2 コーディネーター（Rust, スター型, webrtc-rs 0.21.2）
-   ⇅ NBD 127.0.0.1:10810（ループバックのみ）
-NBD クライアント（libnbd、または同じゲスト内の nbd-client -b 4096）
-```
-
-内部ネットワーク用。HTTP に認証はないので、インターネットに出すならアクセス制御付きのプロキシの後ろに置く。
+揮発性で、暗号化・チェックサム・認証はない。耐久性も前進も保証せず、読めないときは EIO（間違ったデータは返さない）。
+HTTP は内部ネットワークか、アクセス制御付きのプロキシの後ろに置くこと。NBD はループバックのみ。
 
 ## しくみ
 
-- **ページ**: 4 KiB。全バイト同じページ（ゼロ含む）はメタデータだけ。それ以外は LZ4（1/16 以上縮まなければ無圧縮）。
-- **符号**: Reed-Solomon 4+4 で固定（シャード番号 0〜7、1 ドナーに 1 個）。書き込み時の生きたドナーが 4 台未満なら
-  EIO、8 台以上なら 8 台に置く。足りなかった番号や失った番号は、後で空いているドナーに同じ番号で足す（作り直しはしない）。
-  修復は生き残りシャードが少ないページから、同時 4 ページまで、最低優先度の通信で。
-- **世代とフェンス**: 書き込みごとに新しい世代 ID と新しいスロット。各シャードの先頭 8 バイトが世代で、読むときに一致しない
-  シャードは捨てる（遅れて届いた古い書き込みが再利用スロットを上書きしても、間違ったデータは返らない）。
-- **書き込み**: 置いたシャード数を n として 4 + ⌈(n−4)/2⌉ 個の ACK でコミット。遅いものは止めずに続け、
-  遅れた ACK はそのまま反映、失敗したものだけ修復対象にする。上書き（TRIM 含む）がコミットされたら古い世代の
-  未送信の書き込みは捨てる（送信済みは取り消せない）。スロットは参照も未決の書き込みもなくなってから解放する。
-- **読み込み**: 生きているシャード全部に同時に要求し、先に揃った 4 個で復元。1 回の要求は 1 KiB まで（1 パケット）、
-  落ちたら 100 ms、200 ms、…と間隔を倍にして再送、操作タイムアウト（10 s）で EIO。
-- **送信順と背圧**: ドナーごとに 読み → 書き → 修復 の順に送り、送信待ち + 応答待ちは 256 まで（超えたら待つ。
-  新しいページはその間そのドナーを避ける）。スロットは 256 バイト刻みのサイズクラスでコーディネーターが管理する。
-- **切断と猶予**: 切れたドナーは 60 秒（`BIGMEM2_GRACE_SECS`）猶予。同じページ（同じ token）が戻ればメモリはそのまま。
-  Stop・タブを閉じる（bye）は即座に失う。猶予切れの判定は修復とは独立に毎秒行う。
-- **NBD**: fixed newstyle、単純応答。READ/WRITE/FLUSH/TRIM/WRITE_ZEROES。要求は 4 KiB 単位のみ（最小ブロック
-  サイズ 4096 を通知、ずれた要求は EINVAL）。WRITE はコミット後に応答するので FLUSH はすぐ返す。
+- 4 KiB ページ。全バイト同じページはメタデータだけ、それ以外は LZ4（縮まなければ無圧縮）。
+- Reed-Solomon 4+4 固定。ページごとに 4〜8 台の別々のドナーに 1 シャードずつ置き、任意の 4 個で読める。
+  生きたドナーが 4 台未満なら新しい書き込みは EIO。欠けたシャードは後で空いているドナーに同じ番号で足す
+  （生き残りが少ないページから、背景で）。
+- 書き込みは毎回新しい世代・新しいスロット。シャード先頭 8 バイトの世代で古いデータを弾く。
+  4 + ⌈(置いた数−4)/2⌉ 個の ACK でコミットし、残りは背景で完了を待つ。上書きされた世代の未送信分は捨てる。
+- 読みは生きたシャード全部に同時に要求し、先に揃った 4 個で復元する（再送なしのチャネル、アプリ側で再送）。
+- 切れたドナーは猶予時間のあいだ保持し、同じページが戻ればそのまま再開する。Stop・タブを閉じると即座に失う。
 
-フレーム（ビッグエンディアン）: `op u8 | status u8 | 0 u16 | id u32 | offset u32 | len u32 | payload`。READ=1 / WRITE=2、
-応答は op|0x80 で、要求が来たチャネルに返す。シグナリングは `POST offer {token, mib, label, offer}` → answer。
+## ビルドと起動
 
-## 設定（環境変数）
+```sh
+cargo build --release
+BIGMEM2_HTTP=0.0.0.0:8793 target/release/bigmem2      # ブラウザで http://<host>:8793/bigmem2/ を開いて Start
+```
 
-| 変数 | 既定 | 意味 |
+| 環境変数 | 既定 | 意味 |
 |---|---|---|
-| `BIGMEM2_HTTP` | 127.0.0.1:8793 | ページ・シグナリング・状態（`/bigmem2/`） |
-| `BIGMEM2_NBD` | 127.0.0.1:10810 | NBD。ループバック以外にしないこと |
-| `BIGMEM2_ICE_SERVERS` | `[]` | RTCIceServer の JSON 配列（STUN/TURN）。ページにも埋め込まれる |
-| `BIGMEM2_RTC_UDP` | 0.0.0.0:0 | WebRTC の UDP 待ち受け。`IP:PORT` か `IP:LO-HI` |
+| `BIGMEM2_HTTP` | 127.0.0.1:8793 | ドナーページ・シグナリング・状態 |
+| `BIGMEM2_NBD` | 127.0.0.1:10810 | NBD（ループバック以外にしないこと） |
+| `BIGMEM2_DEVICE_MIB` | 1024 | デバイス容量（シンプロビジョニング） |
+| `BIGMEM2_GRACE_SECS` | 60 | 切れたドナーを待つ時間 |
+| `BIGMEM2_OP_TIMEOUT_MS` | 10000 | 1 回の読み・書きの上限 |
+| `BIGMEM2_RTC_UDP` | 0.0.0.0:0 | WebRTC の UDP 待ち受け。`IP:PORT` か `IP:LO-HI`、カンマ区切り |
 | `BIGMEM2_RTC_PUBLIC_IP` | なし | host 候補として広告する IP（1:1 NAT・ポート転送） |
-| `BIGMEM2_DEVICE_MIB` / `BIGMEM2_GRACE_SECS` / `BIGMEM2_OP_TIMEOUT_MS` | 1024 / 60 / 10000 | 容量・猶予・タイムアウト |
+| `BIGMEM2_ICE_SERVERS` | `[]` | RTCIceServer の JSON 配列（STUN/TURN）。ページにも同じものが渡る |
+| `RUST_LOG` | info | ログ |
 
-ドナーとコーディネーターの間に UDP が通ればどこで動かしてもよい。公開 IP なら UDP 範囲を開けて `BIGMEM2_RTC_UDP`、
-NAT の内側なら `BIGMEM2_ICE_SERVERS` に STUN（ドナー側が対称型 NAT なら TURN が要る）。
+ドナーからコーディネーターの UDP に届くこと。NAT の内側なら STUN（対称型 NAT には TURN）を `BIGMEM2_ICE_SERVERS` に。
+
+## 外部インターフェース
+
+HTTP（`BIGMEM2_HTTP`）:
+- `GET /bigmem2/` ドナーページ。
+- `POST /bigmem2/offer` `{token, mib, label, offer}` → answer（RTCSessionDescription の JSON）。non-trickle。
+  token はページを開くたびに作る乱数（16〜64 文字）で、同じ token の再接続は再開扱い。mib は 64/128/256/512。
+- `GET /bigmem2/api/status` 状態の JSON（ドナー一覧、ページ数、ページごとの生きたシャード数、修復待ち、エラー数など）。
+
+WebRTC: ページが DataChannel を 2 本開く。`rel`（信頼性あり・順序なし）で書き込みと JSON 制御（welcome / status / bye / path）、
+`lossy`（順序なし・maxRetransmits 0）で読み込み。バイナリフレームはビッグエンディアンで
+`op u8 | status u8 | 0 u16 | id u32 | offset u32 | len u32 | payload`、READ=1 / WRITE=2、応答は op|0x80 を同じチャネルに返す。
+
+NBD（`BIGMEM2_NBD`）: fixed newstyle、既定のエクスポートのみ、単純応答。READ / WRITE / FLUSH / TRIM / WRITE_ZEROES、
+1 接続で並行処理。要求は 4 KiB の倍数・境界のみ（最小ブロックサイズ 4096 を通知、それ以外は EINVAL）。
+WRITE はコミット後に応答するので FLUSH はすぐ返る。エラーは EIO（読めない・書けない）、ENOSPC（範囲外の書き込み）、EINVAL。
+
+## swap の例（使い捨ての Linux で。普段使いのホストではやらない）
+
+コーディネーターと NBD クライアントを同じマシンに置き、ドナーを 4 台以上つないでから:
+
+```sh
+sudo modprobe nbd
+sudo nbd-client -b 4096 -t 30 127.0.0.1 10810 /dev/nbd0
+sudo mkswap /dev/nbd0 && sudo swapon /dev/nbd0
+# 終わり
+sudo swapoff /dev/nbd0 && sudo nbd-client -d /dev/nbd0
+```
 
 ## 試験
 
 ```sh
-cargo test --release      # 決定的テスト 12 件、0.05 s（ビルド込み数秒〜十数秒）
-cargo build --release && node scripts/run.mjs   # 実ブラウザのスモーク試験、約 12 s
-swaptest/build-initrd.sh && node swaptest/run.mjs   # 任意: 使い捨て KVM ゲストで swap（ホストでは swap にしない）
+cargo test --release                            # 決定的テスト（偽ドナー + Tokio の停止時間）、1 秒未満
+cargo build --release && node scripts/run.mjs   # 実ブラウザのスモーク試験（約 12 s）
 ```
 
-決定的テスト（`src/store_tests.rs`）は本物の `Link` の向こうにメモリ上の偽ドナーを置き、Tokio の停止時間で動かす。
-4 台未満で EIO・4〜8 台への配置、目標 ACK でのコミットと遅れた ACK、失敗シャードの書き直し、切断と再接続・猶予切れ後の修復、
-ドナー追加で欠けた番号を足す（生き残りが少ない順、世代は変わらない）、飽和ドナーの回避と読みの優先、古い世代の取り消し、
-再利用スロットへの遅れた書き込みのフェンス、競合書き込み、再送の間隔と修復が詰まっても猶予切れが進むこと。
-毎回「ドナーの使用量 = ページ表が参照するスロットの合計」も確かめる。
-
-スモーク試験（`scripts/run.mjs`）は自前のポート（HTTP 28793 / NBD 28810）でコーディネーターとヘッドレス Chrome 5 タブを起動し、
-libnbd（`scripts/check.py`）で 4 MiB を書いて読み、1 タブをネットワークごと落として読み、新しいタブで欠けたシャードが
-足されるのを確かめる。2026-12-04 の結果: SMOKE OK、11.6 s。
-
-親ディレクトリの webrtc-nbd-demo（元の PoC）とは別クレート。以前の版（WebSocket 転送 4c75034、可変形・再符号化・
-5 % 損失の試験と SCTP 調整 1bcd84e まで）は git の履歴にある。
+スモーク試験は google-chrome（ヘッドレス）、Node 22 以降、python3 と libnbd の Python バインディング（`nbd`）を使う。
+自前のポート（HTTP 28793 / NBD 28810）でコーディネーターと 5 タブを起動し、4 MiB を書いて読み、1 タブを落として読み、
+新しいタブに欠けたシャードが足されるのを確かめる。

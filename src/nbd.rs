@@ -1,4 +1,4 @@
-//! NBD server (fixed newstyle, simple replies), adapted from ../src/main.rs of webrtc-nbd-demo.
+//! NBD server (fixed newstyle, simple replies).
 //! Requests on one connection run concurrently (the kernel client pipelines them); replies go out as
 //! they complete. FLUSH returns at once: a WRITE is only acknowledged after its pages are committed,
 //! and committed means "in donor memory", which is all this volatile device ever offers.
