@@ -1,8 +1,8 @@
-//! WebRTC donor transport (webrtc-rs, same pinned stack as the parent demo).
+//! WebRTC donor transport (webrtc-rs).
 //!
-//! Signaling is one non-trickle offer/answer over HTTP (POST /offer). The page opens two
-//! DataChannels: "rel" (reliable, unordered: writes and JSON control) and "lossy" (unordered,
-//! maxRetransmits 0: reads, retried by `store::Link`). Options are documented in main.rs (`--help`).
+//! Signaling is one non-trickle offer/answer relayed by the control server (control.rs). The page opens
+//! two DataChannels: "rel" (reliable, unordered: writes and JSON control) and "lossy" (unordered,
+//! maxRetransmits 0: reads, retried by `store::Link`).
 
 use anyhow::Context;
 use log::info;
@@ -19,8 +19,6 @@ use webrtc::peer_connection::{
 
 pub struct Config {
     ice_servers: Vec<RTCIceServer>,
-    /// Same list as JSON, embedded in the page.
-    pub ice_json: String,
     udp: Vec<String>,
     public_ip: Option<IpAddr>,
     /// Serializes port picking from ranges.
@@ -52,7 +50,6 @@ impl Config {
             .collect();
         let cfg = Config {
             ice_servers,
-            ice_json,
             udp,
             public_ip,
             pick: Default::default(),
@@ -117,12 +114,15 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-/// Answers the page's offer. Returns the answer (JSON RTCSessionDescription) and a future that yields the
-/// peer once both channels are open.
+/// Answers the page's offer. Returns the answer and a future that yields the peer once both channels
+/// are open.
 pub async fn answer(
     cfg: &Config,
     offer: RTCSessionDescription,
-) -> anyhow::Result<(String, impl Future<Output = anyhow::Result<Peer>> + use<>)> {
+) -> anyhow::Result<(
+    RTCSessionDescription,
+    impl Future<Output = anyhow::Result<Peer>> + use<>,
+)> {
     let mut se = SettingEngineBuilder::new()
         .with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled);
     if let Some(ip) = &cfg.public_ip {
@@ -177,5 +177,5 @@ pub async fn answer(
             dead: dead_rx,
         })
     };
-    Ok((serde_json::to_string(&local)?, ready))
+    Ok((local, ready))
 }

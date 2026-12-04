@@ -839,7 +839,7 @@ impl Store {
         Ok(())
     }
 
-    // ---- status for the page and /api/status ----
+    // ---- status snapshot (pushed to the control server) ----
 
     pub fn status(&self) -> Status {
         let g = self.inner.lock().unwrap();
