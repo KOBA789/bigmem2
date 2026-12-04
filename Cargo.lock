@@ -2243,8 +2243,6 @@ dependencies = [
 [[package]]
 name = "rtc-sctp"
 version = "0.21.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "352a1b2c60d17d5f51a25533850278eca71277b67e4cd6b03ef256dc4649e761"
 dependencies = [
  "bytes",
  "crc32c",

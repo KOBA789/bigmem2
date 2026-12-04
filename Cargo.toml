@@ -30,3 +30,9 @@ debug = 1
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+# rtc-sctp with a shorter retransmission timeout: RTO min 200 ms / max 3 s instead of 1 s / 60 s
+# (vendor/rtc-sctp/src/association/timer.rs, the only change). Under 5 % loss the upstream backoff
+# stalled whole associations for tens of seconds, lossy reads included.
+[patch.crates-io]
+rtc-sctp = { path = "vendor/rtc-sctp" }

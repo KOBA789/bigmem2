@@ -101,7 +101,11 @@ impl PeerConnectionEventHandler for Handler {
 /// Answers the page's offer. Returns the answer (JSON RTCSessionDescription) and a future that yields the
 /// peer once both channels are open.
 pub async fn answer(cfg: &Config, offer: RTCSessionDescription) -> anyhow::Result<(String, impl Future<Output = anyhow::Result<Peer>> + use<>)> {
-    let mut se = SettingEngineBuilder::new().with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled);
+    // Weighted fair queueing between the channels: by default SCTP sends unordered messages of all
+    // streams from one FIFO, so lossy reads would queue behind every reliable write.
+    let mut se = SettingEngineBuilder::new()
+        .with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled)
+        .with_sctp_weighted_fair_queueing(true);
     if let Some(ip) = &cfg.public_ip {
         se = se.with_nat_1to1_ips(vec![ip.clone()], RTCIceCandidateType::Host);
     }
