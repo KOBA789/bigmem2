@@ -1,9 +1,11 @@
 // BIG MEMORY 2 experiment: real coordinator binary + headless Chrome tabs as donors + libnbd workload.
 // Usage: (cd bigmem2 && cargo build --release) && node bigmem2/scripts/run.mjs
 // Uses its own loopback ports (HTTP 28793, NBD 28810) with auth off; does not touch the deployed service.
-// "drop" = the page loses its socket for good without saying bye (network gone): grace, then repair.
+// "drop" = the page's peer connection goes away for good without bye (network gone): grace, then repair.
 // "close" = the tab is closed (pagehide sends bye): the memory is gone, repair starts at once.
-// Env: CHROME, DONORS (8), MIB (64), PAGES (16384 = 64 MiB), GRACE (8 s)
+// LOSS=5 re-runs everything inside an unprivileged user+network namespace whose loopback drops 5 % of all
+// packets (tc netem), so the lossy read channel really loses messages. The host network is not touched.
+// Env: CHROME, DONORS (8), MIB (64), PAGES (16384 = 64 MiB), GRACE (8 s), LOSS (0)
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +13,13 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const LOSS = process.env.LOSS ?? "0";
+if (LOSS !== "0" && !process.env.IN_NETNS) {
+  const cmd = `ip link set lo up && tc qdisc add dev lo root netem loss ${LOSS}% && exec node ${fileURLToPath(import.meta.url)}`;
+  try { execFileSync("unshare", ["-rn", "sh", "-c", cmd], { stdio: "inherit", env: { ...process.env, IN_NETNS: "1" } }); }
+  catch { process.exitCode = 1; }
+  process.exit();
+}
 const BIN = join(HERE, "../target/release/bigmem2");
 const HTTP = "127.0.0.1:28793", NBDURI = "nbd://127.0.0.1:28810";
 const URL = `http://${HTTP}/bigmem2/`;
@@ -27,13 +36,17 @@ const expect = (ok, what) => { log((ok ? "PASS " : "FAIL ") + what); if (!ok) fa
 const server = spawn(BIN, [], {
   stdio: ["ignore", "inherit", "inherit"],
   env: { ...process.env, RUST_LOG: "info", BIGMEM2_NOAUTH: "1", BIGMEM2_HTTP: HTTP, BIGMEM2_NBD: "127.0.0.1:28810",
-    BIGMEM2_GRACE_SECS: String(GRACE), BIGMEM2_DEVICE_MIB: "1024", BIGMEM2_OP_TIMEOUT_MS: "3000" },
+    BIGMEM2_GRACE_SECS: String(GRACE), BIGMEM2_DEVICE_MIB: "1024",
+    BIGMEM2_RTC_UDP: "127.0.0.1:0" },
 });
 const profile = mkdtempSync(join(tmpdir(), "bigmem2-"));
 const chrome = spawn(process.env.CHROME ?? "google-chrome", [
   "--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
   "--disable-component-update", "--disable-sync", "--disable-default-apps",
   "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
+  // let WebRTC offer a plain 127.0.0.1 host candidate (no mDNS-hidden addresses)
+  "--allow-loopback-in-peer-connection", "--disable-features=WebRtcHideLocalIpsWithMdns",
+  ...(process.env.IN_NETNS ? ["--no-sandbox"] : []),
   "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank",
 ], { stdio: "ignore" });
 
@@ -55,7 +68,7 @@ async function openTab(port) {
   for (let i = 0; i < 100 && !(await ev(`document.readyState === "complete" && !!document.getElementById("start")`)); i++) await sleep(100);
   return {
     ev,
-    drop: () => ev("running = false; ws.close()"),
+    drop: () => ev("running = false; lost(peer.pc)"),
     close: () => { ws.close(); return fetch(`http://127.0.0.1:${port}/json/close/${targetId}`); },
   };
 }
@@ -72,7 +85,7 @@ const count = (s, st) => s.donors.filter(d => d.state === st).length;
 const brief = s => `donors live=${count(s, "live")} grace=${count(s, "grace")} ` +
   `shapes=${JSON.stringify(s.shapes)} coded=${s.pages_coded} filled=${s.pages_filled} stored=${(s.stored_bytes / 2 ** 20).toFixed(1)}MiB ` +
   `logical=${(s.logical_bytes / 2 ** 20).toFixed(1)}MiB degraded=${s.degraded} waiting=${s.waiting_pages} unreadable=${s.unreadable} ` +
-  `backlog=${s.repair_backlog} repaired=${s.repaired} hedged=${s.hedged} rerr=${s.read_err} werr=${s.write_err}`;
+  `backlog=${s.repair_backlog} repaired=${s.repaired} hedged=${s.hedged} retries=${s.read_retries} rerr=${s.read_err} werr=${s.write_err}`;
 async function waitStatus(pred, what, ms = 120000) {
   const t0 = Date.now();
   for (;;) {
@@ -99,7 +112,7 @@ const ok = r => r.errors === 0 && r.mismatch === 0;
 try {
   const port = await cdpPort();
   for (let i = 0; i < 50; i++) { try { await fetch(URL); break; } catch { await sleep(100); } }
-  log(`# BIG MEMORY 2 run ${new Date().toISOString()} donors=${DONORS}x${MIB}MiB pages=${PAGES} grace=${GRACE}s`);
+  log(`# BIG MEMORY 2 run ${new Date().toISOString()} donors=${DONORS}x${MIB}MiB pages=${PAGES} grace=${GRACE}s loss=${LOSS}%`);
 
   log("\n## 1. single browser: 1+0, mixed pages");
   const tabs = [await startDonor(port)];
@@ -109,6 +122,8 @@ try {
   let s = await status();
   log(`  ${brief(s)}`);
   expect(s.shapes["1+0"] > 0, "single-browser pages are 1+0");
+  for (let i = 0; i < 30 && !(await tabs[0].ev("path")); i++) await sleep(200);
+  log(`  WebRTC path: ${await tabs[0].ev("path")}`);
 
   log(`\n## 2. ${DONORS - 1} more browsers join: background re-encode to the wider shape`);
   for (let i = 1; i < DONORS; i++) tabs.push(await startDonor(port));
@@ -123,11 +138,13 @@ try {
   log(`  ${brief(s)}`);
   log(`  stored/logical = ${(s.stored_bytes / s.logical_bytes).toFixed(2)} (coded pages only: ${(s.stored_bytes / (s.pages_coded * 4096)).toFixed(2)})`);
 
-  log("\n## 4. WebSocket drop, same page reconnects: resume with memory intact, no repair");
+  log("\n## 4. peer connection lost, same page reconnects: resume with memory intact, no repair");
   const before = (await status()).repaired;
-  await tabs[0].ev("ws.close()");
+  await tabs[0].ev("lost(peer.pc)");
   await waitStatus(s => count(s, "live") === DONORS, "resumed", 20000);
-  expect(await tabs[0].ev(`document.getElementById("detail").textContent.includes("再接続")`), "page reports resumed");
+  let resumed = false;
+  for (let i = 0; i < 100 && !resumed; i++, await sleep(200)) resumed = await tabs[0].ev(`document.getElementById("detail").textContent.includes("再接続")`);
+  expect(resumed, "page reports resumed");
   expect(ok(check("verify", 2, 4096, PAGES)), "read back after resume");
   expect((await status()).repaired === before, "no repair needed after resume");
 

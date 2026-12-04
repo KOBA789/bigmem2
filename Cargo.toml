@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util", "signal"] }
-axum = { version = "0.8", features = ["ws"] }
+axum = "0.8"
 futures = "0.3"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 reed-solomon-erasure = "6"

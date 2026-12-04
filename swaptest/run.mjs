@@ -1,5 +1,6 @@
 // Controlled swap test: throwaway KVM guest (no disk) runs the bigmem2 coordinator, nbd-client and swap.
-// Host side: only headless Chrome tabs (donors) reaching the guest through hostfwd 127.0.0.1:38793.
+// Host side: only headless Chrome tabs (donors) reaching the guest through loopback hostfwds
+// (TCP 38793 for the page and the offer, UDP 38800-38815 for WebRTC).
 // The host never attaches NBD and never enables swap. Usage: swaptest/build-initrd.sh && node swaptest/run.mjs
 // Env: DONORS (8), MIB (128), GUEST_ARGS ("exp.dev=512 exp.memmax=64M exp.alloc=192")
 import { spawn, execFileSync } from "node:child_process";
@@ -24,6 +25,7 @@ const profile = mkdtempSync(join(tmpdir(), "bigmem2-swap-"));
 const chrome = spawn("google-chrome", [
   "--headless=new", "--no-first-run", "--disable-background-networking", "--disable-component-update", "--disable-sync",
   "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
+  "--allow-loopback-in-peer-connection", "--disable-features=WebRtcHideLocalIpsWithMdns",
   "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank",
 ], { stdio: "ignore" });
 async function cdpPort() {
@@ -42,7 +44,7 @@ async function startDonor(port) {
   const ev = async e => (await new Promise(r => { pending.set(++id, r); ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: e, returnByValue: true, awaitPromise: true } })); })).result.result?.value;
   for (let i = 0; i < 100 && !(await ev(`!!document.getElementById("start")`)); i++) await sleep(100);
   await ev(`document.getElementById("mib").value = "${MIB}"; document.getElementById("start").click()`);
-  return { ev, drop: () => ev("running = false; ws.close()") };
+  return { ev, drop: () => ev("running = false; lost(peer.pc)") };
 }
 
 const qemu = ["-n", "timeout", "900", "qemu-system-x86_64",
@@ -50,7 +52,8 @@ const qemu = ["-n", "timeout", "900", "qemu-system-x86_64",
   "-nographic", "-monitor", "none", "-no-reboot", "-nodefaults", "-serial", "stdio",
   "-kernel", join(WORK, "vmlinuz"), "-initrd", join(WORK, "initrd.img"),
   "-append", `console=ttyS0 rdinit=/exp/init panic=-1 loglevel=4 exp.donors=${DONORS} ${GUEST_ARGS}`,
-  "-netdev", "user,id=n0,restrict=on,net=10.0.2.0/24,hostfwd=tcp:127.0.0.1:38793-:8793",
+  "-netdev", "user,id=n0,restrict=on,net=10.0.2.0/24,hostfwd=tcp:127.0.0.1:38793-:8793," +
+    Array.from({ length: 16 }, (_, i) => `hostfwd=udp:127.0.0.1:${38800 + i}-:${38800 + i}`).join(","),
   "-device", "virtio-net-pci,netdev=n0"];
 writeFileSync(join(LOGS, "qemu-cmd.txt"), "sudo " + qemu.join(" ") + "\n");
 const serial = createWriteStream(join(LOGS, "guest-serial.log"));

@@ -31,6 +31,9 @@ pub struct Config {
     pub op_timeout: Duration,
     /// Reads start with k+1 shards; the rest are asked after this delay (or as soon as one fails).
     pub hedge: Duration,
+    /// After k ACKs, how long a write still waits for the other shards. Longer than the SCTP minimum
+    /// retransmission timeout (1 s in webrtc-rs), so one lost packet does not leave the shard missing.
+    pub write_grace: Duration,
     /// Writes leave this fraction of every donor free (repair may use it).
     pub reserve: f64,
     pub donor_inflight: usize,
@@ -39,28 +42,30 @@ pub struct Config {
 
 // ---- donor link --------------------------------------------------------------------------------
 
-/// One live donor connection. Frames: op u8 | status u8 | 0 u16 | id u32 | offset u32 | len u32 | payload.
-/// `tx` is reliable and ordered (WebSocket, or the WebRTC "rel" DataChannel) and carries writes.
-/// `lossy` (WebRTC "lossy" DataChannel: unordered, maxRetransmits 0) carries reads: a lost request or reply
-/// is retried by the application after `retry` (each retry is a new id; late replies are ignored).
+/// One live donor peer. Frames: op u8 | status u8 | 0 u16 | id u32 | offset u32 | len u32 | payload.
+/// `rel` is the reliable (unordered) DataChannel and carries writes. `lossy` (unordered, maxRetransmits 0)
+/// carries reads: a lost request or reply is retried by the application after an adaptive timeout,
+/// 4 × the smoothed reply time of first tries (Karn), clamped to `retry` (each try is a new id; late
+/// replies are ignored). Adaptive, so queueing under congestion does not turn into a retry storm.
 pub struct Link {
-    pub tx: mpsc::Sender<Vec<u8>>,
-    pub lossy: Option<(mpsc::Sender<Vec<u8>>, Retry)>,
+    rel: mpsc::Sender<Vec<u8>>,
+    lossy: mpsc::Sender<Vec<u8>>,
+    retry: Retry,
+    srtt_us: AtomicU64,
     pending: Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>,
     next: AtomicU32,
     permits: Semaphore,
-    pub retries: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
 pub struct Retry {
-    pub after: Duration,
-    pub tries: u32,
+    pub min: Duration,
+    pub max: Duration,
 }
 
 impl Link {
-    pub fn new(tx: mpsc::Sender<Vec<u8>>, lossy: Option<(mpsc::Sender<Vec<u8>>, Retry)>, inflight: usize) -> Self {
-        Link { tx, lossy, pending: Mutex::default(), next: AtomicU32::new(1), permits: Semaphore::new(inflight), retries: AtomicU64::new(0) }
+    pub fn new(rel: mpsc::Sender<Vec<u8>>, lossy: mpsc::Sender<Vec<u8>>, retry: Retry, inflight: usize) -> Self {
+        Link { rel, lossy, retry, srtt_us: AtomicU64::new(retry.max.as_micros() as u64 / 4), pending: Mutex::default(), next: AtomicU32::new(1), permits: Semaphore::new(inflight) }
     }
 
     /// Delivers a donor reply. Error replies just drop the waiter (the call fails).
@@ -81,15 +86,19 @@ impl Link {
     }
 
     async fn call(&self, op: u8, off: u32, len: u32, payload: &[u8], t: Duration) -> Option<Vec<u8>> {
-        let (tx, retry) = match &self.lossy {
-            Some((tx, r)) if op == OP_READ => (tx, *r),
-            _ => (&self.tx, Retry { after: t, tries: 1 }),
-        };
+        let lossy = op == OP_READ;
+        let tx = if lossy { &self.lossy } else { &self.rel };
         tokio::time::timeout(t, async {
             let _permit = self.permits.acquire().await.ok()?;
-            for attempt in 0..retry.tries {
+            for attempt in 0.. {
+                let after = if lossy {
+                    Duration::from_micros(4 * self.srtt_us.load(Relaxed)).clamp(self.retry.min, self.retry.max)
+                } else {
+                    t
+                };
+                let sent = Instant::now();
                 if attempt > 0 {
-                    self.retries.fetch_add(1, Relaxed);
+                    RETRIES.fetch_add(1, Relaxed);
                 }
                 let id = self.next.fetch_add(1, Relaxed);
                 let (otx, rx) = oneshot::channel();
@@ -101,23 +110,33 @@ impl Link {
                 }
                 f.extend_from_slice(payload);
                 let r = match tx.send(f).await {
-                    Ok(()) => tokio::time::timeout(retry.after, rx).await,
+                    Ok(()) => tokio::time::timeout(after, rx).await,
                     Err(_) => return None,
                 };
                 self.pending.lock().unwrap().remove(&id);
                 match r {
-                    Ok(Ok(b)) => return Some(b),
+                    Ok(Ok(b)) => {
+                        if attempt == 0 {
+                            let us = sent.elapsed().as_micros() as u64;
+                            let old = self.srtt_us.load(Relaxed);
+                            self.srtt_us.store(old - old / 8 + us / 8, Relaxed);
+                        }
+                        return Some(b);
+                    }
                     Ok(Err(_)) => return None, // donor error reply or link failed
                     Err(_) => {}               // timed out: lost on the lossy channel, retry
                 }
             }
-            None
+            unreachable!()
         })
         .await
         .ok()
         .flatten()
     }
 }
+
+/// Read retries on lossy channels (all donors), shown in the status.
+static RETRIES: AtomicU64 = AtomicU64::new(0);
 
 // ---- allocation ------------------------------------------------------------------------------
 
@@ -379,7 +398,7 @@ impl Store {
             };
             *self.last_shape.lock().unwrap() = (k, m);
             let shards = codec::split(&c, k, m);
-            // ACK before commit: wait for every shard, but once k have ACKed give the rest only `hedge`.
+            // ACK before commit: wait for every shard, but once k have ACKed give the rest only `write_grace`.
             let mut acks: Vec<Option<Vec<u8>>> = vec![None; targets.len()];
             {
                 let mut running: FuturesUnordered<_> = targets
@@ -403,7 +422,7 @@ impl Store {
                     if r.is_some() {
                         n_ok += 1;
                         if n_ok == k {
-                            deadline = Some(tokio::time::Instant::now() + self.cfg.hedge);
+                            deadline = Some(tokio::time::Instant::now() + self.cfg.write_grace);
                         }
                     }
                     acks[i] = r;
@@ -690,6 +709,7 @@ impl Store {
             shard_tx: c.shard_tx.load(Relaxed),
             shard_rx: c.shard_rx.load(Relaxed),
             hedged: c.hedged.load(Relaxed),
+            read_retries: RETRIES.load(Relaxed),
             stale: c.stale.load(Relaxed),
             deferred: g.deferred.len(),
         }
@@ -729,6 +749,7 @@ pub struct Status {
     shard_tx: u64,
     shard_rx: u64,
     hedged: u64,
+    read_retries: u64,
     stale: u64,
     deferred: usize,
 }
