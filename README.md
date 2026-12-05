@@ -25,7 +25,7 @@ cargo run --release -p bigmem2-control    # control server, 0.0.0.0:8793
 cargo run --release -p bigmem2            # storage server, dials ws://127.0.0.1:8793/api/storage
 ```
 
-The donor page and the control server must share one origin: route `/api/` to the control server and everything else to the static files in `frontend/`, e.g. with a reverse proxy. Open that origin in **at least 4 browser tabs** and click **Start**. STUN/TURN for the browser side: `ICE_SERVERS` in `frontend/index.html`.
+The donor page and the control server must share one origin: route `/api/` to the control server and everything else to the static files in `frontend/`, e.g. with a reverse proxy. Open that origin in **at least 4 browser tabs** and click **Start**. Browser-side STUN defaults to `stun:stun.l.google.com:19302`; configure STUN/TURN in `ICE_SERVERS` in `frontend/index.html`.
 
 Attach it via NBD (e.g. as swap on Linux):
 
