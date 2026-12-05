@@ -9,7 +9,7 @@ export class Donor {
   id = 0; // assigned by welcome
   path = ""; // selected ICE candidate pair, for display
   ops = { r: 0, w: 0, rb: 0, wb: 0 };
-  #mem = null; #peer = null; #retry = 0;
+  #mem = null; #peer = null; #retry = 0; #label = "";
   // random per Donor (i.e. per page load): a reconnect resumes; a reload is a new donor
   #token = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 
@@ -21,8 +21,9 @@ export class Donor {
   get running() { return this.#mem !== null; }
 
   // Throws if the memory cannot be allocated.
-  start(bytes) {
+  start(bytes, label = "") {
     this.#mem = new Uint8Array(bytes);
+    this.#label = label;
     this.#connect();
   }
 
@@ -38,7 +39,7 @@ export class Donor {
   }
 
   async #connect() {
-    this.onState("接続中…");
+    this.onState("接続中");
     const pc = new RTCPeerConnection({ iceServers: this.iceServers });
     const rel = pc.createDataChannel("rel", { ordered: false }); // reliable; unordered avoids head-of-line blocking
     rel.binaryType = "arraybuffer";
@@ -58,7 +59,7 @@ export class Donor {
 
   #hello(pc, rel) {
     if (this.#peer?.pc !== pc) return;
-    rel.send(JSON.stringify({ type: "hello", token: this.#token, capacity: this.#mem.length, label: label() }));
+    rel.send(JSON.stringify({ type: "hello", token: this.#token, capacity: this.#mem.length, label: this.#label }));
     setTimeout(() => this.#reportPath(pc, rel), 1000);
   }
 
@@ -66,7 +67,7 @@ export class Donor {
     const m = JSON.parse(t);
     if (m.type !== "welcome") return;
     this.id = m.id; this.#retry = 0;
-    this.onState("提供中", `ドナー #${m.id}${m.resumed ? "（再接続：データ保持）" : ""}`);
+    this.onState("稼働中", `#${m.id}${m.resumed ? " (再接続)" : ""}`);
   }
 
   #frame(dc, buf) {
@@ -86,7 +87,7 @@ export class Donor {
     pc.close(); this.#peer = null; this.path = "";
     if (!this.running) return;
     this.#retry = Math.min(this.#retry + 1, 5);
-    this.onState("切断 — 再接続待ち", `${this.#retry} 秒後に再試行（猶予時間内であればデータは保持されます）`);
+    this.onState("再接続待ち", `${this.#retry}s 後`);
     setTimeout(() => this.running && !this.#peer && this.#connect(), this.#retry * 1000);
   }
 
@@ -108,10 +109,3 @@ const gathered = pc => new Promise(r => {
   pc.addEventListener("icegatheringstatechange", () => pc.iceGatheringState === "complete" && r());
   setTimeout(r, 5000);
 });
-
-function label() {
-  const ua = navigator.userAgent;
-  const os = /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "?";
-  const br = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "?";
-  return (/Headless/.test(ua) ? "headless " : "") + br + " / " + os;
-}

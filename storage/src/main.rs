@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::RTCSessionDescription;
 
-const SIZES_MIB: [u64; 4] = [64, 128, 256, 512];
+const DONOR_CAPACITY: u64 = 128 << 20;
 
 /// BIG MEMORY 2 storage server: pools memory from browser tabs and serves it as an NBD block device.
 #[derive(clap::Parser)]
@@ -134,12 +134,10 @@ async fn hello(rel: &Arc<dyn DataChannel>) -> anyhow::Result<(String, u64, Strin
         }) = serde_json::from_slice(&m.data)
         {
             anyhow::ensure!(
-                (16..=64).contains(&token.len())
-                    && capacity % (1 << 20) == 0
-                    && SIZES_MIB.contains(&(capacity >> 20)),
+                (16..=64).contains(&token.len()) && capacity == DONOR_CAPACITY,
                 "bad hello"
             );
-            return Ok((token, capacity, label.chars().take(40).collect()));
+            return Ok((token, capacity, label.trim().chars().take(40).collect()));
         }
     }
     anyhow::bail!("channel closed before hello")

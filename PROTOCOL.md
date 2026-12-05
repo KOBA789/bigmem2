@@ -31,7 +31,7 @@ The storage server dials `--control-url` (e.g. `ws://host:8793/api/storage`) and
 
 The page creates one reliable, unordered channel `rel`; it carries JSON control (text) and binary frames.
 
-1. When it is open, the page sends `{"type":"hello","token":"<16–64 chars>","capacity":<bytes>,"label":"..."}`. `capacity` is 64, 128, 256 or 512 MiB. `token` is random per page load; the same token from a new connection resumes a donor still in its grace period, with its memory.
+1. When it is open, the page sends `{"type":"hello","token":"<16–64 chars>","capacity":<bytes>,"label":"..."}`. `capacity` is 128 MiB. `token` is random per page load; the same token from a new connection resumes a donor still in its grace period, with its memory.
 2. The storage server answers `{"type":"welcome","id":N,"resumed":bool}` and only then sends requests. The channel is unordered, so a request may arrive before the welcome; the page serves requests as soon as it holds memory. A missing or invalid hello within 10 s closes the connection.
 3. Other JSON: page → storage `{"type":"bye"}` (drop me now; memory is gone) and `{"type":"path",...}` (selected ICE pair, logged only).
 

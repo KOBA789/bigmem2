@@ -2,7 +2,7 @@
 
 Pool memory from browser tabs over WebRTC and expose it as an NBD block device (mainly for Linux swap).
 
-Browsers (**donors**) open a static page and lend a `Uint8Array` (64–512 MiB). The **storage server** (`bigmem2`) erasure-codes 4 KiB pages across them and serves the result over NBD. A thin **control server** (`bigmem2-control`) relays WebRTC offers and the latest status between them, so the storage server needs no HTTP ingress. Volatile, no persistence, no checksums or auth.
+Browsers (**donors**) open a static page and lend a 128 MiB `Uint8Array`. The **storage server** (`bigmem2`) erasure-codes 4 KiB pages across them and serves the result over NBD. A thin **control server** (`bigmem2-control`) relays WebRTC offers and the latest status between them, so the storage server needs no HTTP ingress. Volatile, no persistence, no checksums or auth.
 
 ```text
 +------------+  NBD   +-------------+  WebRTC DataChannel  +-------------+  static files  +-----------+
